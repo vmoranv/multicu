@@ -142,8 +142,7 @@ impl ComputerUseApplication {
         epoch: u64,
     ) -> Result<(), ApplicationError> {
         self.controls
-            .run_if_authorized(lease_id, || self.controls.authorize_epoch(epoch))
-            .map_err(ApplicationError::Control)?
+            .authorize_lease_and_epoch(lease_id, epoch)
             .map_err(ApplicationError::Control)
     }
 

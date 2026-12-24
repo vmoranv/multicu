@@ -51,10 +51,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let backend: Arc<dyn ComputerBackend> = platform::backend();
     let application = Arc::new(ComputerUseApplication::new(controls, backend));
     let reaper_application = Arc::clone(&application);
+    let reaper_controls = application.control_registry();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             interval.tick().await;
+            if !reaper_controls.has_expired_lease() {
+                continue;
+            }
             let application = Arc::clone(&reaper_application);
             match tokio::task::spawn_blocking(move || application.expire_control_lease()).await {
                 Ok(true) => {
