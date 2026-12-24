@@ -1,13 +1,18 @@
 //! Session ownership for native audio devices and negotiated Opus transport.
 
 use std::{
-    sync::{Arc, Condvar, Mutex, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicU32, Ordering},
+        mpsc as std_mpsc,
+    },
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -392,6 +397,95 @@ where
     Ok(vec![task])
 }
 
+const DECODE_QUEUE_DEPTH: usize = 4;
+const NO_SEQUENCE: u32 = u32::MAX;
+
+struct DecodePacket {
+    sequence: u16,
+    payload: Bytes,
+    received_at: Instant,
+}
+
+struct PersistentAudioDecoder {
+    tx: Option<std_mpsc::SyncSender<DecodePacket>>,
+    error_rx: oneshot::Receiver<String>,
+    last_sequence: Arc<AtomicU32>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PersistentAudioDecoder {
+    fn spawn<G>(playback: Arc<AudioQueue>, capacity_guard: G) -> Result<Self, String>
+    where
+        G: Send + 'static,
+    {
+        let mut decoder = OpusPlaybackReceiver::new(playback).map_err(|e| e.to_string())?;
+        let (tx, rx) = std_mpsc::sync_channel::<DecodePacket>(DECODE_QUEUE_DEPTH);
+        let (error_tx, error_rx) = oneshot::channel::<String>();
+        let last_sequence = Arc::new(AtomicU32::new(NO_SEQUENCE));
+        let worker_last_seq = Arc::clone(&last_sequence);
+        let join = std::thread::Builder::new()
+            .name("multicu-audio-decoder".into())
+            .spawn(move || {
+                let _capacity_guard = capacity_guard;
+                let mut recycled_pcm: Option<Vec<i16>> = None;
+                while let Ok(pkt) = rx.recv() {
+                    match decoder.push_rtp_block_with_recycled(
+                        pkt.sequence,
+                        &pkt.payload,
+                        pkt.received_at,
+                        recycled_pcm.take(),
+                    ) {
+                        Ok((decoded, next_recycled)) => {
+                            recycled_pcm = next_recycled;
+                            if decoded {
+                                worker_last_seq.store(u32::from(pkt.sequence), Ordering::Release);
+                            }
+                        }
+                        Err(error) => {
+                            let _ = error_tx.send(error.to_string());
+                            return;
+                        }
+                    }
+                }
+            })
+            .map_err(|error| format!("spawn audio decoder thread: {error}"))?;
+        Ok(Self {
+            tx: Some(tx),
+            error_rx,
+            last_sequence,
+            join: Some(join),
+        })
+    }
+
+    #[inline]
+    fn is_late_sequence(&self, sequence: u16) -> bool {
+        let prev = self.last_sequence.load(Ordering::Acquire);
+        if prev == NO_SEQUENCE {
+            return false;
+        }
+        let delta = sequence.wrapping_sub(prev as u16);
+        delta == 0 || delta >= 0x8000
+    }
+
+    async fn shutdown(mut self) {
+        self.tx.take();
+        if let Some(join) = self.join.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = join.join();
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for PersistentAudioDecoder {
+    fn drop(&mut self) {
+        // Dropping `tx` wakes and terminates the decoder thread so it releases
+        // its `capacity_guard` even if the async task is aborted before `shutdown`.
+        self.tx.take();
+    }
+}
+
 async fn receive_audio<G>(
     mut tracks: mpsc::Receiver<Arc<dyn TrackRemote>>,
     playback: Option<Arc<AudioQueue>>,
@@ -412,29 +506,35 @@ where
         }
     };
     let mut active: Option<(Arc<dyn TrackRemote>, u32)> = None;
-    let mut decoder = Some(OpusPlaybackReceiver::new(playback).map_err(|e| e.to_string())?);
-    // Recycled PCM buffer carried from the previous decode handoff back into
-    // the next blocking task, avoiding a pool lock on the async side.
-    let mut recycled_pcm: Option<Vec<i16>> = None;
+    let mut decoder = PersistentAudioDecoder::spawn(playback, capacity_guard)?;
     let mut tracks_open = true;
-    loop {
+    let result = loop {
         tokio::select! {
-            _ = cancellation.cancelled() => return Ok(()),
+            _ = cancellation.cancelled() => break Ok(()),
+            err = &mut decoder.error_rx => {
+                break match err {
+                    Ok(msg) => Err(msg),
+                    Err(_) => Err("audio decode worker stopped unexpectedly".into()),
+                };
+            },
             track = tracks.recv(), if tracks_open => {
                 let Some(track) = track else {
                     tracks_open = false;
-                    if active.is_none() { return Err("remote track source closed".into()); }
+                    if active.is_none() { break Err("remote track source closed".into()); }
                     continue;
                 };
                 if track.kind().await != RtpCodecKind::Audio { continue; }
-                if active.is_some() { return Err("only one remote Opus track is supported".into()); }
+                if active.is_some() { break Err("only one remote Opus track is supported".into()); }
                 let ssrcs = track.ssrcs().await;
-                if ssrcs.len() != 1 { return Err("remote audio must have exactly one SSRC".into()); }
+                if ssrcs.len() != 1 { break Err("remote audio must have exactly one SSRC".into()); }
                 let ssrc = ssrcs[0];
-                let codec = track.codec(ssrc).await.ok_or("remote audio codec is absent")?;
+                let codec = match track.codec(ssrc).await {
+                    Some(codec) => codec,
+                    None => break Err("remote audio codec is absent".into()),
+                };
                 if !codec.mime_type.eq_ignore_ascii_case("audio/opus")
                     || codec.clock_rate != 48_000 || !(1..=2).contains(&codec.channels) {
-                    return Err("remote playback requires Opus at 48 kHz".into());
+                    break Err("remote playback requires Opus at 48 kHz".into());
                 }
                 active = Some((track, ssrc));
             },
@@ -442,51 +542,56 @@ where
                 match event {
                     Some(TrackRemoteEvent::OnRtpPacket(packet)) => {
                         if packet.header.ssrc != active.as_ref().expect("active track").1 {
-                            return Err("remote audio SSRC changed".into());
+                            break Err("remote audio SSRC changed".into());
                         }
                         // Late or duplicate packets decode nothing; check the
-                        // wrap-aware predicate on the async side to avoid a
-                        // blocking-pool round trip for every reordered packet.
-                        if decoder
-                            .as_ref()
-                            .is_some_and(|decoder| decoder.is_late_sequence(packet.header.sequence_number))
-                        {
+                        // wrap-aware predicate on the async side to skip the
+                        // channel handoff completely.
+                        if decoder.is_late_sequence(packet.header.sequence_number) {
                             continue;
                         }
-                        let received_at = Instant::now();
-                        let mut receiver = decoder.take().expect("owned Opus decoder");
-                        let decode_guard = capacity_guard.clone();
-                        let worker_recycled = recycled_pcm.take();
-                        let decode = tokio::task::spawn_blocking(move || {
-                            let _capacity_guard = decode_guard;
-                            receiver
-                                .push_rtp_block_with_recycled(
-                                    packet.header.sequence_number,
-                                    &packet.payload,
-                                    received_at,
-                                    worker_recycled,
-                                )
-                                .map(|(decoded, next_recycled)| (receiver, decoded, next_recycled))
-                                .map_err(|error| error.to_string())
-                        });
-                        let (receiver, _decoded, next_recycled) = tokio::select! {
-                            _ = cancellation.cancelled() => return Ok(()),
-                            decoded = decode => decoded
-                                .map_err(|e| format!("audio decode worker: {e}"))??,
+                        let pkt = DecodePacket {
+                            sequence: packet.header.sequence_number,
+                            payload: packet.payload,
+                            received_at: Instant::now(),
                         };
-                        decoder = Some(receiver);
-                        // The decoded block stays queued for the playback worker;
-                        // the recycled buffer rides the next handoff for free.
-                        recycled_pcm = next_recycled;
+                        let Some(tx) = decoder.tx.as_ref() else {
+                            break Err("audio decode worker closed".into());
+                        };
+                        match tx.try_send(pkt) {
+                            Ok(()) => {}
+                            Err(std_mpsc::TrySendError::Full(pkt)) => {
+                                // Rare backpressure: offload the blocking send so
+                                // the async executor never stalls.
+                                let tx = tx.clone();
+                                let send = tokio::task::spawn_blocking(move || tx.send(pkt));
+                                tokio::select! {
+                                    _ = cancellation.cancelled() => break Ok(()),
+                                    res = send => {
+                                        if res.map_err(|e| format!("audio decode send: {e}"))?.is_err() {
+                                            break Err("audio decode worker stopped".into());
+                                        }
+                                    }
+                                }
+                            }
+                            Err(std_mpsc::TrySendError::Disconnected(_)) => {
+                                break match decoder.error_rx.try_recv() {
+                                    Ok(msg) => Err(msg),
+                                    Err(_) => Err("audio decode worker stopped".into()),
+                                };
+                            }
+                        }
                     },
                     Some(TrackRemoteEvent::OnError | TrackRemoteEvent::OnEnding | TrackRemoteEvent::OnEnded) | None => {
-                        return Err("remote audio track ended before cancellation".into());
+                        break Err("remote audio track ended before cancellation".into());
                     },
                     _ => {},
                 }
             },
         }
-    }
+    };
+    decoder.shutdown().await;
+    result
 }
 
 #[cfg(test)]
@@ -747,5 +852,17 @@ mod tests {
             assert!(error.contains("remote track source closed"));
         }
         assert!(cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn persistent_audio_decoder_shuts_down_and_releases_capacity_guard() {
+        let capacity = Arc::new(Semaphore::new(1));
+        let guard = Arc::new(Arc::clone(&capacity).acquire_owned().await.unwrap());
+        let queue = Arc::new(AudioQueue::new(2).unwrap());
+        let decoder = PersistentAudioDecoder::spawn(queue, guard).unwrap();
+        assert_eq!(capacity.available_permits(), 0);
+        assert!(!decoder.is_late_sequence(1));
+        decoder.shutdown().await;
+        assert_eq!(capacity.available_permits(), 1);
     }
 }

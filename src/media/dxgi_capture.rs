@@ -18,7 +18,7 @@ use windows::{
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::{
-                D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION,
                 D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
                 ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
@@ -26,8 +26,8 @@ use windows::{
             Dxgi::{
                 Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
                 DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-                DXGI_SHARED_RESOURCE_READ, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication,
-                IDXGIResource, IDXGIResource1,
+                DXGI_OUTDUPL_MOVE_RECT, DXGI_SHARED_RESOURCE_READ, IDXGIDevice, IDXGIOutput1,
+                IDXGIOutputDuplication, IDXGIResource, IDXGIResource1,
             },
         },
     },
@@ -35,6 +35,20 @@ use windows::{
 };
 
 use super::observation::{DIFF_GRID_COLS, DIFF_GRID_ROWS, ObservationDiffMeta};
+
+fn format_diff_mask_hex(mask: [u64; 3]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 48];
+    for (w_idx, &word) in mask.iter().enumerate() {
+        let base = w_idx * 16;
+        for nibble in 0..16 {
+            let shift = (15 - nibble) * 4;
+            out[base + nibble] = HEX[((word >> shift) & 0xF) as usize];
+        }
+    }
+    // SAFETY: Every byte in `out` is drawn from ASCII `HEX`.
+    unsafe { String::from_utf8_unchecked(out.to_vec()) }
+}
 
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -60,10 +74,7 @@ impl DxgiSharedFrame {
     /// Encode `diff_mask` as 48 lowercase hex characters (`mask[0]`, `mask[1]`,
     /// `mask[2]`).
     pub fn diff_mask_hex(&self) -> String {
-        format!(
-            "{:016x}{:016x}{:016x}",
-            self.diff_mask[0], self.diff_mask[1], self.diff_mask[2]
-        )
+        format_diff_mask_hex(self.diff_mask)
     }
 
     /// Convert into [`ObservationDiffMeta`] for tiered routing and trace logs.
@@ -124,16 +135,15 @@ fn dirty_rects_iter_to_diff_mask(
             continue;
         }
 
-        let tx_start = ((x0 * cols) / w).min(cols - 1);
-        let tx_end = ((x1 * cols).div_ceil(w)).max(tx_start + 1).min(cols);
+        let tx_start = ((x0 << 4) / w).min(cols - 1);
+        let tx_end = ((x1 << 4).div_ceil(w)).max(tx_start + 1).min(cols);
         let ty_start = ((y0 * rows) / h).min(rows - 1);
         let ty_end = ((y1 * rows).div_ceil(h)).max(ty_start + 1).min(rows);
         let row_bits: u64 = ((1u64 << (tx_end - tx_start)) - 1) << tx_start;
 
         for ty in ty_start..ty_end {
-            let bit_off = ty * cols;
-            let word = bit_off / 64;
-            let shift = bit_off % 64;
+            let word = ty >> 2;
+            let shift = (ty & 3) << 4;
             mask[word] |= row_bits << shift;
         }
         any_dirty = true;
@@ -163,6 +173,10 @@ fn full_screen_mask() -> ([u64; 3], u16, u16, Option<[u16; 4]>) {
     (mask, total_tiles, 10_000, Some([0, 0, 1000, 1000]))
 }
 
+/// Maximum dirty rect count eligible for sparse `CopySubresourceRegion`
+/// instead of a full-surface `CopyResource`.
+const MAX_SPARSE_DIRTY_RECTS: usize = 8;
+
 /// Zero-copy DXGI Desktop Duplication producer backed by a persistent named
 /// shared `ID3D11Texture2D` in GPU memory.
 pub struct DxgiDesktopDuplicator {
@@ -176,6 +190,7 @@ pub struct DxgiDesktopDuplicator {
     width: u32,
     height: u32,
     dirty_buf: Vec<RECT>,
+    move_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     needs_keyframe: bool,
 }
 
@@ -313,6 +328,7 @@ impl DxgiDesktopDuplicator {
             width,
             height,
             dirty_buf: Vec::with_capacity(64),
+            move_buf: Vec::with_capacity(16),
             needs_keyframe: true,
         })
     }
@@ -389,11 +405,10 @@ impl DxgiDesktopDuplicator {
     ) -> Result<DxgiSharedFrame, String> {
         let desktop_resource = desktop_resource
             .ok_or_else(|| "AcquireNextFrame succeeded with null resource".to_owned())?;
-        let src_texture: ID3D11Texture2D = desktop_resource
-            .cast()
-            .map_err(|e| format!("cast desktop ID3D11Texture2D failed: {e}"))?;
 
         let has_image_update = frame_info.LastPresentTime != 0;
+        let mut dirty_count = 0usize;
+        let mut move_count = 0usize;
         let (is_keyframe, diff_mask, changed_tiles, change_ratio_bps, changed_bbox) = if self
             .needs_keyframe
         {
@@ -401,6 +416,31 @@ impl DxgiDesktopDuplicator {
             let (mask, tiles, bps, bbox) = full_screen_mask();
             (true, mask, tiles, bps, bbox)
         } else if frame_info.TotalMetadataBufferSize > 0 {
+            let move_size = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+            let needed_moves = (frame_info.TotalMetadataBufferSize as usize).div_ceil(move_size);
+            if self.move_buf.len() < needed_moves {
+                self.move_buf
+                    .resize(needed_moves, DXGI_OUTDUPL_MOVE_RECT::default());
+            }
+            let move_buf_bytes = (self.move_buf.len() * move_size) as u32;
+            let mut move_required_bytes = 0u32;
+            // Query move rects so sparse `CopySubresourceRegion` is only used
+            // when zero move rects occurred.
+            if unsafe {
+                self.duplication.GetFrameMoveRects(
+                    move_buf_bytes,
+                    self.move_buf.as_mut_ptr(),
+                    &mut move_required_bytes,
+                )
+            }
+            .is_ok()
+            {
+                move_count = (move_required_bytes as usize) / move_size;
+            } else {
+                // Conservatively force full CopyResource if move-rect query fails.
+                move_count = 1;
+            }
+
             let rect_size = std::mem::size_of::<RECT>();
             let needed_rects = (frame_info.TotalMetadataBufferSize as usize).div_ceil(rect_size);
             if self.dirty_buf.len() < needed_rects {
@@ -418,9 +458,9 @@ impl DxgiDesktopDuplicator {
             }
             .map_err(|e| format!("GetFrameDirtyRects failed: {e}"))?;
 
-            let count = (required_bytes as usize) / rect_size;
+            dirty_count = (required_bytes as usize) / rect_size;
             let (mask, tiles, bbox) = dirty_rects_iter_to_diff_mask(
-                self.dirty_buf[..count]
+                self.dirty_buf[..dirty_count]
                     .iter()
                     .map(|r| [r.left, r.top, r.right, r.bottom]),
                 self.width,
@@ -434,12 +474,44 @@ impl DxgiDesktopDuplicator {
         };
 
         if is_keyframe || has_image_update || changed_tiles > 0 {
-            let src_res: ID3D11Resource = src_texture
+            // Cast `IDXGIResource` directly to `ID3D11Resource` without an
+            // intermediate `ID3D11Texture2D` COM QueryInterface round-trip.
+            let src_res: ID3D11Resource = desktop_resource
                 .cast()
                 .map_err(|e| format!("cast src ID3D11Resource failed: {e}"))?;
-            // SAFETY: Both resources are `ID3D11Texture2D` with identical dimensions and format.
+            let sparse_boxes = if !is_keyframe
+                && frame_info.AccumulatedFrames > 0
+                && move_count == 0
+                && (1..=MAX_SPARSE_DIRTY_RECTS).contains(&dirty_count)
+            {
+                build_sparse_copy_boxes(
+                    &self.dirty_buf[..dirty_count],
+                    self.width,
+                    self.height,
+                )
+            } else {
+                None
+            };
+            // SAFETY: Both resources are `ID3D11Texture2D` with identical
+            // dimensions/format, and every `D3D11_BOX` is strictly clamped to
+            // `0 <= left < right <= width`, `0 <= top < bottom <= height`, `0..1`.
             unsafe {
-                self.context.CopyResource(&self.shared_resource, &src_res);
+                if let Some((boxes, count)) = sparse_boxes {
+                    for b in &boxes[..count] {
+                        self.context.CopySubresourceRegion(
+                            &self.shared_resource,
+                            0,
+                            b.left,
+                            b.top,
+                            0,
+                            &src_res,
+                            0,
+                            Some(b),
+                        );
+                    }
+                } else {
+                    self.context.CopyResource(&self.shared_resource, &src_res);
+                }
                 self.context.Flush();
             }
         }
@@ -456,6 +528,48 @@ impl DxgiDesktopDuplicator {
             changed_bbox,
         })
     }
+}
+
+/// Validate and clamp up to `MAX_SPARSE_DIRTY_RECTS` dirty rects into stack
+/// `D3D11_BOX` regions when their combined area is strictly below 25% of the
+/// frame. Returns `None` to trigger a full-frame `CopyResource`.
+fn build_sparse_copy_boxes(
+    rects: &[RECT],
+    width: u32,
+    height: u32,
+) -> Option<([D3D11_BOX; MAX_SPARSE_DIRTY_RECTS], usize)> {
+    if rects.is_empty() || rects.len() > MAX_SPARSE_DIRTY_RECTS || width == 0 || height == 0 {
+        return None;
+    }
+    let w_i32 = width.min(i32::MAX as u32) as i32;
+    let h_i32 = height.min(i32::MAX as u32) as i32;
+    let area_budget = (u64::from(width) * u64::from(height)) / 4;
+    let mut boxes = [D3D11_BOX::default(); MAX_SPARSE_DIRTY_RECTS];
+    let mut count = 0usize;
+    let mut dirty_area = 0u64;
+    for r in rects {
+        let left = r.left.clamp(0, w_i32) as u32;
+        let top = r.top.clamp(0, h_i32) as u32;
+        let right = r.right.clamp(0, w_i32) as u32;
+        let bottom = r.bottom.clamp(0, h_i32) as u32;
+        if left >= right || top >= bottom {
+            continue;
+        }
+        dirty_area = dirty_area.saturating_add(u64::from(right - left) * u64::from(bottom - top));
+        if dirty_area >= area_budget {
+            return None;
+        }
+        boxes[count] = D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right,
+            bottom,
+            back: 1,
+        };
+        count += 1;
+    }
+    (count > 0).then_some((boxes, count))
 }
 
 /// Lightweight zero-copy DXGI frame descriptor returned by [`DxgiCaptureProvider`].
@@ -539,6 +653,47 @@ mod tests {
         assert_eq!(mask_empty, [0, 0, 0]);
         assert_eq!(tiles_empty, 0);
         assert_eq!(bbox_empty, None);
+    }
+
+    #[test]
+    fn sparse_copy_boxes_clamp_and_reject_large_or_invalid_regions() {
+        let small = [RECT {
+            left: -10,
+            top: 20,
+            right: 100,
+            bottom: 120,
+        }];
+        let (boxes, count) = build_sparse_copy_boxes(&small, 1920, 1080).expect("sparse box");
+        assert_eq!(count, 1);
+        assert_eq!(
+            (
+                boxes[0].left,
+                boxes[0].top,
+                boxes[0].right,
+                boxes[0].bottom,
+                boxes[0].front,
+                boxes[0].back
+            ),
+            (0, 20, 100, 120, 0, 1)
+        );
+
+        // Over 25% of 1920x1080 -> must fall back to full CopyResource (None).
+        let big = [RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 400,
+        }];
+        assert!(build_sparse_copy_boxes(&big, 1920, 1080).is_none());
+
+        // Empty/degenerate rect -> None.
+        let degenerate = [RECT {
+            left: 100,
+            top: 100,
+            right: 100,
+            bottom: 200,
+        }];
+        assert!(build_sparse_copy_boxes(&degenerate, 1920, 1080).is_none());
     }
 
     #[test]

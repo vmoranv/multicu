@@ -100,7 +100,8 @@ impl StagingSlot {
 
 struct CaptureHandler {
     context: HandlerContext,
-    slots: Vec<StagingSlot>,
+    slots: [StagingSlot; STAGING_SLOT_COUNT],
+    next_slot: usize,
     device_context: Option<ID3D11DeviceContext>,
 }
 
@@ -111,9 +112,8 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
     fn new(context: Context<Self::Flags>) -> Result<Self, Self::Error> {
         Ok(Self {
             context: context.flags,
-            slots: (0..STAGING_SLOT_COUNT)
-                .map(|_| StagingSlot::new())
-                .collect(),
+            slots: std::array::from_fn(|_| StagingSlot::new()),
+            next_slot: 0,
             device_context: None,
         })
     }
@@ -126,6 +126,7 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         let result = copy_and_publish(
             frame,
             &mut self.slots,
+            &mut self.next_slot,
             &mut self.device_context,
             &self.context,
         );
@@ -144,7 +145,8 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
 #[allow(clippy::mem_forget)] // deliberate leak keeps an active D3D11 mapping valid
 fn copy_and_publish(
     frame: &mut Frame<'_>,
-    slots: &mut [StagingSlot],
+    slots: &mut [StagingSlot; STAGING_SLOT_COUNT],
+    next_slot: &mut usize,
     device_context: &mut Option<ID3D11DeviceContext>,
     context: &HandlerContext,
 ) -> Result<(), HandlerError> {
@@ -160,16 +162,18 @@ fn copy_and_publish(
     expected_buffer_len(width, height, context.max_pixels)?;
     let format = frame.desc().Format;
     let d3d = frame.device_context();
-    // A slot is reclaimable only when this capture thread holds the sole
-    // lease reference; any mailbox snapshot or consumer keeps it busy.
-    let Some(index) = slots
-        .iter_mut()
-        .position(|slot| Arc::get_mut(&mut slot.lease).is_some())
+    // Round-robin slot selection avoids immediately remapping the staging
+    // texture that was just unmapped when another free slot is available.
+    let start = *next_slot % STAGING_SLOT_COUNT;
+    let Some(index) = (0..STAGING_SLOT_COUNT)
+        .map(|offset| (start + offset) % STAGING_SLOT_COUNT)
+        .find(|&idx| Arc::get_mut(&mut slots[idx].lease).is_some())
     else {
-        // Both staging buffers are still being read by the consumer. Skipping
+        // All staging buffers are still being read by the consumer. Skipping
         // this callback applies natural backpressure without copying.
         return Ok(());
     };
+    *next_slot = (index + 1) % STAGING_SLOT_COUNT;
     let slot = &mut slots[index];
     if slot.mapped {
         if let Some(texture) = slot.texture.as_ref() {

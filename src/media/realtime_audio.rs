@@ -4,7 +4,11 @@ use super::{
     audio::{AudioError, AudioQueue, CHANNELS, PcmBlock},
     observation::AudioObservationTap,
 };
-use bytes::Bytes;
+
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct CachePadded<T>(T);
+use bytes::{Bytes, BytesMut};
 use opura::{
     celt::{FrameSize, input::InputRate},
     decoder::OpusDecoder,
@@ -13,9 +17,10 @@ use opura::{
 };
 use rtc::media::Sample;
 use std::{
+    collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc as std_mpsc,
     },
     time::{Duration, Instant},
@@ -36,9 +41,30 @@ const AUDIO_POP_TIMEOUT: Duration = Duration::from_millis(100);
 /// memmove that `record` pays once the buffer is full.
 const MAX_RECORDED_WRITES: usize = 256;
 
+/// Reusable slab capacity on the async RTP writer side: `BytesMut::split_to`
+/// and `freeze()` auto-reclaim once prior `Bytes` handles drop, eliminating
+/// per-packet `Vec<u8>` and `Bytes` control-block allocations in steady state.
+const RTP_PACKET_SLAB_BYTES: usize = 4096;
+
 struct EncodedAudioBatch {
     captured_at: Instant,
-    packets: Vec<Vec<u8>>,
+    payload: Vec<u8>,
+    packet_lens: Vec<usize>,
+}
+
+impl EncodedAudioBatch {
+    fn new() -> Self {
+        Self {
+            captured_at: Instant::now(),
+            payload: Vec::with_capacity(512),
+            packet_lens: Vec::with_capacity(4),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.payload.clear();
+        self.packet_lens.clear();
+    }
 }
 
 struct AudioSenderThreadGuard {
@@ -66,6 +92,7 @@ pub struct OpusPcmEncoder {
     // instead of the 28 KB codec state on every PCM block.
     encoder: Box<OpusEncoder>,
     pending: Vec<i16>,
+    scratch_packet: Vec<u8>,
 }
 impl OpusPcmEncoder {
     pub fn new() -> Result<Self, AudioError> {
@@ -75,6 +102,7 @@ impl OpusPcmEncoder {
                     .map_err(|error| AudioError::Codec(error.to_string()))?,
             ),
             pending: Vec::with_capacity(FRAME_SAMPLES),
+            scratch_packet: Vec::with_capacity(160),
         })
     }
     /// Clear buffered PCM and codec prediction state while retaining allocations.
@@ -103,6 +131,61 @@ impl OpusPcmEncoder {
     ) -> Result<(), AudioError> {
         self.encode_impl(block, packets, true)
     }
+    /// Encode complete 10 ms frames into a flat contiguous payload buffer plus
+    /// per-packet lengths, preserving all buffer capacities across blocks.
+    pub(crate) fn encode_flat_into(
+        &mut self,
+        block: &PcmBlock,
+        payload: &mut Vec<u8>,
+        packet_lens: &mut Vec<usize>,
+    ) -> Result<(), AudioError> {
+        payload.clear();
+        packet_lens.clear();
+        if block.discontinuity {
+            self.reset()?;
+        }
+        let samples = block.samples();
+        if self.pending.is_empty() && samples.len().is_multiple_of(FRAME_SAMPLES) {
+            for frame in samples.as_chunks::<FRAME_SAMPLES>().0 {
+                self.encoder
+                    .encode_into_in_place(
+                        FrameSize::Ms10,
+                        frame,
+                        160,
+                        EncodeOptions::default(),
+                        &mut self.scratch_packet,
+                    )
+                    .map_err(|error| AudioError::Codec(error.to_string()))?;
+                payload.extend_from_slice(&self.scratch_packet);
+                packet_lens.push(self.scratch_packet.len());
+            }
+            return Ok(());
+        }
+        self.pending.extend_from_slice(samples);
+        let complete_samples = self.pending.len() / FRAME_SAMPLES * FRAME_SAMPLES;
+        if complete_samples == 0 {
+            return Ok(());
+        }
+        for frame in self.pending[..complete_samples]
+            .as_chunks::<FRAME_SAMPLES>()
+            .0
+        {
+            self.encoder
+                .encode_into_in_place(
+                    FrameSize::Ms10,
+                    frame,
+                    160,
+                    EncodeOptions::default(),
+                    &mut self.scratch_packet,
+                )
+                .map_err(|error| AudioError::Codec(error.to_string()))?;
+            payload.extend_from_slice(&self.scratch_packet);
+            packet_lens.push(self.scratch_packet.len());
+        }
+        self.pending.drain(..complete_samples);
+        Ok(())
+    }
+
     fn encode_impl(
         &mut self,
         block: &PcmBlock,
@@ -264,7 +347,7 @@ impl OpusPlaybackReceiver {
             }
         }
         let expected = usize::from(packet.duration_samples()) * CHANNELS;
-        // `decode_into` writes every sample in the returned prefix, and the
+        // `decode_into_in_place` writes every sample in the returned prefix, and the
         // buffer is truncated to that prefix, so no zero-fill is needed.
         let mut pcm = match recycled {
             Some(buffer) => super::audio::resize_for_overwrite(buffer, expected),
@@ -285,13 +368,32 @@ impl OpusPlaybackReceiver {
     }
 }
 
+#[derive(Debug)]
+struct RealtimeAudioSenderMetricsInner {
+    writes: CachePadded<std::sync::Mutex<VecDeque<RealtimeAudioWriteSample>>>,
+    writes_count: CachePadded<AtomicUsize>,
+    stale_block_drops: CachePadded<AtomicUsize>,
+    stale_packet_drops: CachePadded<AtomicUsize>,
+    write_errors: CachePadded<AtomicUsize>,
+}
+
+impl Default for RealtimeAudioSenderMetricsInner {
+    fn default() -> Self {
+        Self {
+            writes: CachePadded(std::sync::Mutex::new(VecDeque::with_capacity(
+                MAX_RECORDED_WRITES,
+            ))),
+            writes_count: CachePadded(AtomicUsize::new(0)),
+            stale_block_drops: CachePadded(AtomicUsize::new(0)),
+            stale_packet_drops: CachePadded(AtomicUsize::new(0)),
+            write_errors: CachePadded(AtomicUsize::new(0)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RealtimeAudioSenderMetrics {
-    inner: Arc<std::sync::Mutex<RealtimeAudioSenderMetricsSnapshot>>,
-    writes_count: Arc<std::sync::atomic::AtomicUsize>,
-    stale_block_drops: Arc<std::sync::atomic::AtomicUsize>,
-    stale_packet_drops: Arc<std::sync::atomic::AtomicUsize>,
-    write_errors: Arc<std::sync::atomic::AtomicUsize>,
+    inner: Arc<RealtimeAudioSenderMetricsInner>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -310,34 +412,38 @@ pub struct RealtimeAudioWriteSample {
 
 impl RealtimeAudioSenderMetrics {
     pub fn snapshot(&self) -> RealtimeAudioSenderMetricsSnapshot {
-        let mut snapshot = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        snapshot.stale_block_drops = self
-            .stale_block_drops
-            .load(std::sync::atomic::Ordering::Acquire) as u64;
-        snapshot.stale_packet_drops =
-            self.stale_packet_drops
-                .load(std::sync::atomic::Ordering::Acquire) as u64;
-        snapshot.write_errors = self.write_errors.load(std::sync::atomic::Ordering::Acquire) as u64;
-        snapshot
+        let writes = {
+            let guard = self
+                .inner
+                .writes
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut out = Vec::with_capacity(guard.len());
+            let (s1, s2) = guard.as_slices();
+            out.extend_from_slice(s1);
+            out.extend_from_slice(s2);
+            out
+        };
+        RealtimeAudioSenderMetricsSnapshot {
+            writes,
+            stale_block_drops: self.inner.stale_block_drops.0.load(Ordering::Acquire) as u64,
+            stale_packet_drops: self.inner.stale_packet_drops.0.load(Ordering::Acquire) as u64,
+            write_errors: self.inner.write_errors.0.load(Ordering::Acquire) as u64,
+        }
     }
 
     /// Number of successful RTP sample writes recorded so far.
     pub fn writes_count(&self) -> usize {
-        self.writes_count.load(std::sync::atomic::Ordering::Acquire)
+        self.inner.writes_count.0.load(Ordering::Acquire)
     }
 
     /// Return stale block, stale packet, and write error counts without copying samples.
     pub fn drop_counts(&self) -> (usize, usize, usize) {
         (
-            self.stale_block_drops
-                .load(std::sync::atomic::Ordering::Acquire),
-            self.stale_packet_drops
-                .load(std::sync::atomic::Ordering::Acquire),
-            self.write_errors.load(std::sync::atomic::Ordering::Acquire),
+            self.inner.stale_block_drops.0.load(Ordering::Acquire),
+            self.inner.stale_packet_drops.0.load(Ordering::Acquire),
+            self.inner.write_errors.0.load(Ordering::Acquire),
         )
     }
 
@@ -350,35 +456,36 @@ impl RealtimeAudioSenderMetrics {
     }
 
     fn record(&self, sample: RealtimeAudioWriteSample) {
-        let mut snapshot = self
+        let mut writes = self
             .inner
+            .writes
+            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let excess = snapshot
-            .writes
-            .len()
-            .saturating_sub(MAX_RECORDED_WRITES - 1);
-        if excess > 0 {
-            snapshot.writes.drain(..excess.max(MAX_RECORDED_WRITES / 2));
+        if writes.len() == MAX_RECORDED_WRITES {
+            writes.pop_front();
         }
-        snapshot.writes.push(sample);
-        self.writes_count
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        writes.push_back(sample);
+        drop(writes);
+        self.inner.writes_count.0.fetch_add(1, Ordering::Release);
     }
 
     fn record_stale_block_drop(&self) {
-        self.stale_block_drops
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.inner
+            .stale_block_drops
+            .0
+            .fetch_add(1, Ordering::Release);
     }
 
     fn record_stale_packet_drop(&self) {
-        self.stale_packet_drops
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.inner
+            .stale_packet_drops
+            .0
+            .fetch_add(1, Ordering::Release);
     }
 
     fn record_write_error(&self) {
-        self.write_errors
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.inner.write_errors.0.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -452,24 +559,32 @@ impl RealtimeAudioSender {
         let audio_tap = self.audio_tap.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        // Declare `guard` BEFORE `encoded_rx` so reverse drop order on future
+        // abort/panic ALWAYS drops `encoded_rx` first (unblocking any
+        // `encoded_tx.blocking_send(...)`) before `guard` joins the worker.
+        let mut guard = AudioSenderThreadGuard { stop, join: None };
         let reset_encoder = Arc::new(AtomicBool::new(false));
         let worker_reset = Arc::clone(&reset_encoder);
         let (encoded_tx, mut encoded_rx) = tokio::sync::mpsc::channel::<
             Result<EncodedAudioBatch, AudioError>,
         >(ENCODED_BATCH_QUEUE_DEPTH);
         let (recycle_tx, recycle_rx) =
-            std_mpsc::sync_channel::<Vec<Vec<u8>>>(ENCODED_BATCH_QUEUE_DEPTH);
+            std_mpsc::sync_channel::<EncodedAudioBatch>(ENCODED_BATCH_QUEUE_DEPTH);
         let worker_recycle_tx = recycle_tx.clone();
 
         let handle = std::thread::Builder::new()
             .name("multicu-audio-sender".into())
             .spawn(move || {
+                let mut finished_pcm: Option<Vec<i16>> = None;
                 while !worker_stop.load(Ordering::Acquire) && !worker_cancellation.is_cancelled() {
                     if worker_reset.swap(false, Ordering::AcqRel)
                         && let Err(error) = encoder.reset()
                     {
                         let _ = encoded_tx.blocking_send(Err(error));
                         return;
+                    }
+                    if let Some(buf) = finished_pcm.take() {
+                        queue.recycle_buffer(buf);
                     }
                     let Some(block) = queue.pop(AUDIO_POP_TIMEOUT) else {
                         if queue.is_closed() {
@@ -485,7 +600,7 @@ impl RealtimeAudioSender {
                         if let Some(metrics) = &metrics {
                             metrics.record_stale_block_drop();
                         }
-                        queue.recycle_buffer(block.into_samples());
+                        finished_pcm = Some(block.into_samples());
                         if let Err(error) = encoder.reset() {
                             let _ = encoded_tx.blocking_send(Err(error));
                             return;
@@ -493,10 +608,13 @@ impl RealtimeAudioSender {
                         continue;
                     }
                     let captured_at = block.captured_at;
-                    let mut packets = recycle_rx
-                        .try_recv()
-                        .unwrap_or_else(|_| Vec::with_capacity(2));
-                    let encode_result = encoder.encode_into(&block, &mut packets);
+                    let mut batch = recycle_rx.try_recv().unwrap_or_else(|_| EncodedAudioBatch::new());
+                    batch.captured_at = captured_at;
+                    let encode_result = encoder.encode_flat_into(
+                        &block,
+                        &mut batch.payload,
+                        &mut batch.packet_lens,
+                    );
                     if encode_result.is_ok()
                         && let Some(tap) = &audio_tap
                     {
@@ -504,34 +622,28 @@ impl RealtimeAudioSender {
                         // so an `observe` WAV snapshot never stalls the 10 ms path.
                         tap.push_stereo(block.samples());
                     }
-                    // Encoding no longer needs the PCM buffer; return it to the
-                    // queue's bounded pool so the next WASAPI capture can reuse it.
-                    queue.recycle_buffer(block.into_samples());
+                    // Carry the finished PCM buffer to the next fused pop.
+                    finished_pcm = Some(block.into_samples());
                     if let Err(error) = encode_result {
                         let _ = encoded_tx.blocking_send(Err(error));
                         return;
                     }
-                    if packets.is_empty() {
-                        let _ = worker_recycle_tx.try_send(packets);
+                    if batch.packet_lens.is_empty() {
+                        let _ = worker_recycle_tx.try_send(batch);
                         continue;
                     }
-                    if encoded_tx
-                        .blocking_send(Ok(EncodedAudioBatch {
-                            captured_at,
-                            packets,
-                        }))
-                        .is_err()
-                    {
+                    if encoded_tx.blocking_send(Ok(batch)).is_err() {
                         return;
                     }
                 }
+                if let Some(buf) = finished_pcm {
+                    queue.recycle_buffer(buf);
+                }
             })
             .map_err(|error| AudioError::Worker(format!("spawn audio sender thread: {error}")))?;
-        let mut guard = AudioSenderThreadGuard {
-            stop,
-            join: Some(handle),
-        };
+        guard.join = Some(handle);
 
+        let mut slab = BytesMut::with_capacity(RTP_PACKET_SLAB_BYTES);
         let result = loop {
             let received = tokio::select! {
                 _ = cancellation.cancelled() => break Ok(()),
@@ -540,34 +652,37 @@ impl RealtimeAudioSender {
             let Some(batch) = received else {
                 break Ok(());
             };
-            let EncodedAudioBatch {
-                captured_at,
-                mut packets,
-            } = match batch {
+            let mut batch = match batch {
                 Ok(batch) => batch,
                 Err(error) => break Err(error),
             };
+            let captured_at = batch.captured_at;
             let mut write_error: Option<AudioError> = None;
-            for packet in packets.drain(..) {
-                // Encoding and previous writes may have consumed the freshness budget.
-                if captured_at.elapsed() > self.maximum_age {
+            let mut offset = 0usize;
+            for &pkt_len in &batch.packet_lens {
+                let pkt_bytes = &batch.payload[offset..offset + pkt_len];
+                offset += pkt_len;
+                // One QPC read serves freshness check, Sample timestamp, and
+                // write latency start instead of four separate Instant::now().
+                let now = Instant::now();
+                let age = now.saturating_duration_since(captured_at);
+                if age > self.maximum_age {
                     if let Some(metrics) = &self.metrics {
                         metrics.record_stale_packet_drop();
                     }
                     reset_encoder.store(true, Ordering::Release);
                     break;
                 }
-                let started_at = Instant::now();
-                let write_started = self.metrics.as_ref().map(|_| Instant::now());
+                if slab.capacity() < pkt_len {
+                    slab.reserve(RTP_PACKET_SLAB_BYTES.max(pkt_len));
+                }
+                slab.extend_from_slice(pkt_bytes);
+                let data: Bytes = slab.split_to(pkt_len).freeze();
                 let sample = Sample {
-                    data: Bytes::from(packet),
+                    data,
                     duration: FRAME_DURATION,
-                    ..Sample::new(started_at)
+                    ..Sample::new(now)
                 };
-                let captured_to_write_age_ns = self
-                    .metrics
-                    .as_ref()
-                    .map(|_| captured_at.elapsed().as_nanos().min(u64::MAX as u128) as u64);
                 let result = tokio::select! {
                     _ = cancellation.cancelled() => break,
                     result = self.track.write_sample(self.ssrc, self.payload_type, &sample, &[]) => result,
@@ -581,18 +696,13 @@ impl RealtimeAudioSender {
                 }
                 if let Some(metrics) = &self.metrics {
                     metrics.record(RealtimeAudioWriteSample {
-                        captured_to_write_age_ns: captured_to_write_age_ns
-                            .expect("metrics enabled"),
-                        write_duration_ns: write_started
-                            .expect("metrics enabled")
-                            .elapsed()
-                            .as_nanos()
-                            .min(u64::MAX as u128)
-                            as u64,
+                        captured_to_write_age_ns: age.as_nanos().min(u64::MAX as u128) as u64,
+                        write_duration_ns: now.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                     });
                 }
             }
-            let _ = recycle_tx.try_send(packets);
+            batch.clear();
+            let _ = recycle_tx.try_send(batch);
             if let Some(error) = write_error {
                 break Err(error);
             }
@@ -607,5 +717,112 @@ impl RealtimeAudioSender {
         guard.stop.store(true, Ordering::Release);
         let _ = tokio::task::spawn_blocking(move || guard.stop_and_join()).await;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_flat_into_matches_encode_and_preserves_capacity() {
+        let mut flat_enc = OpusPcmEncoder::new().unwrap();
+        let mut vec_enc = OpusPcmEncoder::new().unwrap();
+        let samples: Vec<i16> = (0..FRAME_SAMPLES * 2)
+            .map(|i| ((i * 73) % 10_000) as i16)
+            .collect();
+        let block = PcmBlock::new(samples, Instant::now(), false).unwrap();
+
+        let expected = vec_enc.encode(&block).unwrap();
+        let mut payload = Vec::with_capacity(512);
+        let mut lens = Vec::with_capacity(4);
+        flat_enc
+            .encode_flat_into(&block, &mut payload, &mut lens)
+            .unwrap();
+        assert_eq!(lens.len(), expected.len());
+        let mut off = 0usize;
+        for (pkt, &len) in expected.iter().zip(&lens) {
+            assert_eq!(&payload[off..off + len], pkt.as_slice());
+            off += len;
+        }
+        assert_eq!(off, payload.len());
+        assert!(payload.capacity() >= 512);
+    }
+
+    #[test]
+    fn audio_sender_metrics_ring_bounds_writes_without_dropping_counts() {
+        let metrics = RealtimeAudioSenderMetrics::default();
+        for i in 0..(MAX_RECORDED_WRITES + 40) as u64 {
+            metrics.record_for_test(i * 10, i);
+        }
+        assert_eq!(metrics.writes_count(), MAX_RECORDED_WRITES + 40);
+        let snap = metrics.snapshot();
+        assert_eq!(snap.writes.len(), MAX_RECORDED_WRITES);
+        assert_eq!(snap.writes.first().unwrap().write_duration_ns, 40);
+        assert_eq!(
+            snap.writes.last().unwrap().write_duration_ns,
+            (MAX_RECORDED_WRITES + 39) as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn aborting_audio_sender_while_channel_full_does_not_deadlock() {
+        use rtc::{
+            media_stream::MediaStreamTrack,
+            rtp_transceiver::rtp_sender::{
+                RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+            },
+        };
+        use std::future::Future;
+
+        let track = Arc::new(
+            TrackLocalStaticSample::new(
+                Instant::now(),
+                MediaStreamTrack::new(
+                    "audio-abort-stream".into(),
+                    "audio-abort-track".into(),
+                    "audio".into(),
+                    RtpCodecKind::Audio,
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters {
+                            ssrc: Some(55),
+                            ..Default::default()
+                        },
+                        codec: RTCRtpCodec {
+                            mime_type: "audio/opus".into(),
+                            clock_rate: 48_000,
+                            channels: 2,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                ),
+            )
+            .unwrap(),
+        );
+        let queue = Arc::new(AudioQueue::new(16).unwrap());
+        let sender =
+            RealtimeAudioSender::new(Arc::clone(&queue), track, 55, 111, Duration::from_secs(5))
+                .unwrap();
+        let token = CancellationToken::new();
+        let mut fut = Box::pin(sender.run(token.clone()));
+        // Poll once to spawn `multicu-audio-sender`, then fill the bounded
+        // channel (depth 4) with > 4 blocks without polling `fut` again.
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        for _ in 0..8 {
+            queue
+                .push(PcmBlock::new(vec![100i16; FRAME_SAMPLES], Instant::now(), false).unwrap())
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Dropping `fut` must drop `encoded_rx` BEFORE `guard` joins worker.
+        let drop_done = tokio::task::spawn_blocking(move || drop(fut));
+        tokio::time::timeout(Duration::from_secs(2), drop_done)
+            .await
+            .expect("dropping audio sender future timed out (deadlock)")
+            .unwrap();
+        assert!(!token.is_cancelled());
     }
 }

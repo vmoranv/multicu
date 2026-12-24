@@ -30,8 +30,16 @@ use webrtc::media_stream::track_local::{TrackLocal, static_sample::TrackLocalSta
 
 use super::{FramePixels, FrameSnapshot, LatestFrameMailbox};
 
-const MAILBOX_WAIT: Duration = Duration::from_secs(1);
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+const MAILBOX_WAIT: Duration = Duration::from_millis(100);
 const VIDEO_CLOCK_RATE: u32 = 90_000;
+/// Bounded encoded-frame queue between the dedicated `multicu-video-encoder`
+/// OS thread and the async WebRTC RTP writer, allowing RTP submission to
+/// overlap with next-frame capture/encode without building latency backlog.
+const ENCODED_VIDEO_QUEUE_DEPTH: usize = 2;
 
 #[derive(Debug)]
 pub enum RealtimeVideoError {
@@ -188,37 +196,95 @@ pub struct VideoSenderSnapshot {
     pub act_to_change_ns: VecDeque<u64>,
 }
 #[derive(Default)]
-pub struct VideoSenderStatistics(Mutex<VideoSenderSnapshot>);
+struct VideoTimingQueues {
+    recent_timings: VecDeque<VideoFrameTiming>,
+    act_to_change_ns: VecDeque<u64>,
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+struct VideoSenderCounters {
+    sent_frames: AtomicU64,
+    overwritten_frames: AtomicU64,
+    age_drops: AtomicU64,
+    encoder_skips: AtomicU64,
+}
+
+#[derive(Default)]
+pub struct VideoSenderStatistics {
+    counters: VideoSenderCounters,
+    timings: CachePadded<Mutex<VideoTimingQueues>>,
+}
+
 impl VideoSenderStatistics {
     pub fn snapshot(&self) -> VideoSenderSnapshot {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        let guard = self.timings.0.lock().unwrap_or_else(PoisonError::into_inner);
+        VideoSenderSnapshot {
+            sent_frames: self.counters.sent_frames.load(Ordering::Acquire),
+            overwritten_frames: self.counters.overwritten_frames.load(Ordering::Acquire),
+            age_drops: self.counters.age_drops.load(Ordering::Acquire),
+            encoder_skips: self.counters.encoder_skips.load(Ordering::Acquire),
+            recent_timings: guard.recent_timings.clone(),
+            act_to_change_ns: guard.act_to_change_ns.clone(),
+        }
     }
-    fn update(&self, update: impl FnOnce(&mut VideoSenderSnapshot)) {
-        update(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+
+    fn add_overwritten(&self, count: u64) {
+        self.counters
+            .overwritten_frames
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
+    fn inc_age_drops(&self) {
+        self.counters.age_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn inc_encoder_skips(&self) {
+        self.counters.encoder_skips.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_sent(&self, timing: VideoFrameTiming, act_to_change_ns: Option<u64>) {
+        self.counters.sent_frames.fetch_add(1, Ordering::Release);
+        let mut guard = self.timings.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.recent_timings.len() == 256 {
+            guard.recent_timings.pop_front();
+        }
+        guard.recent_timings.push_back(timing);
+        if let Some(ns) = act_to_change_ns {
+            if guard.act_to_change_ns.len() == 256 {
+                guard.act_to_change_ns.pop_front();
+            }
+            guard.act_to_change_ns.push_back(ns);
+        }
     }
 }
+
 impl Default for VideoSenderControlInner {
     fn default() -> Self {
         Self {
             keyframe: AtomicBool::new(false),
             immediate: AtomicBool::new(false),
+            waiting_for_immediate: AtomicBool::new(false),
+            _pad_flags: [0; 61],
             act_injection_us: AtomicU64::new(NO_PENDING_ACT),
+            _pad_act: [0; 56],
             immediate_wake: (Mutex::new(()), Condvar::new()),
         }
     }
 }
 
+#[repr(C, align(64))]
 struct VideoSenderControlInner {
     keyframe: AtomicBool,
     immediate: AtomicBool,
+    waiting_for_immediate: AtomicBool,
+    _pad_flags: [u8; 61],
     // Injection timestamp of the newest accepted action, raced with the
     // capture clock. `NO_PENDING_ACT` means "none pending"; microseconds on
     // the process-wide `CLOCK_EPOCH` keep it lock-free and comparable across
     // threads without passing an `Instant` through atomics.
     act_injection_us: AtomicU64,
+    _pad_act: [u8; 56],
     // Lets the blocking pacing wait sleep on the frame deadline and wake
     // immediately when an action requests the next frame, instead of sleeping
     // the full frame interval before noticing `immediate`.
@@ -237,7 +303,19 @@ impl VideoSenderControl {
     /// pacing deadline (used after an action to deliver the next observation
     /// as soon as the desktop changes).
     pub fn request_immediate_frame(&self) {
-        self.0.immediate.store(true, Ordering::Release);
+        self.0.immediate.store(true, Ordering::SeqCst);
+        if self.0.waiting_for_immediate.load(Ordering::SeqCst) {
+            let _guard = self
+                .0
+                .immediate_wake
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.0.immediate_wake.1.notify_all();
+        }
+    }
+
+    fn wake_waiters(&self) {
         let _guard = self
             .0
             .immediate_wake
@@ -248,7 +326,7 @@ impl VideoSenderControl {
     }
 
     fn take_immediate_frame(&self) -> bool {
-        self.0.immediate.swap(false, Ordering::AcqRel)
+        self.0.immediate.swap(false, Ordering::SeqCst)
     }
 
     /// Stamp the injection of an accepted action so the next frame captured
@@ -377,8 +455,9 @@ impl RealtimeVideoSender {
     }
 
     /// Encode and send every fresh frame currently available, always skipping
-    /// overwritten mailbox frames. Cancellation wakes a blocking mailbox wait
-    /// within one second and exits without closing the shared peer connection.
+    /// overwritten mailbox frames. Runs encoding on a dedicated named OS thread
+    /// (`multicu-video-encoder`) so multi-MB OpenH264 & YUV state stays L2-warm
+    /// on one core instead of bouncing across Tokio's blocking pool per frame.
     pub async fn run(mut self, cancellation: CancellationToken) -> Result<(), RealtimeVideoError> {
         if !self
             .track
@@ -389,9 +468,6 @@ impl RealtimeVideoSender {
         {
             return Err(RealtimeVideoError::UnboundSsrc(self.ssrc));
         }
-        // One boxed state is reused across every frame cycle: the async loop
-        // and the blocking worker hand the pointer back and forth without
-        // allocating (or copying the state struct) per frame.
         let mut state = Box::new(BlockingFrameState {
             prepared: PreparedBlockingState {
                 encoder: Some(
@@ -406,122 +482,156 @@ impl RealtimeVideoSender {
             after_sequence: 0,
             next_frame_at: Instant::now(),
         });
-        loop {
-            if cancellation.is_cancelled() {
-                return Ok(());
-            }
-            let mailbox = Arc::clone(&self.mailbox);
-            let statistics = Arc::clone(&self.statistics);
-            let control = self.control.clone();
-            let maximum_pixels = self.maximum_pixels;
-            let maximum_frame_age = self.maximum_frame_age;
-            let frame_duration = self.frame_duration;
-            let started_at = self.started_at;
-            let cancellation_for_task = cancellation.clone();
-            // Hand-off the boxed pointer: moving the task payload between the
-            // async loop and the blocking worker copies no state struct.
-            let encode = tokio::task::spawn_blocking(move || {
-                let mut state = state;
-                let outcome = blocking_frame_cycle(
-                    &mut state,
-                    &mailbox,
-                    &statistics,
-                    &control,
-                    maximum_pixels,
-                    maximum_frame_age,
-                    frame_duration,
-                    started_at,
-                    &cancellation_for_task,
-                );
-                BlockingFrameResult { state, outcome }
-            });
-            let result = tokio::select! {
-                () = cancellation.cancelled() => return Ok(()),
-                result = encode => result.map_err(|error| RealtimeVideoError::BlockingTask(error.to_string()))?,
-            };
-            let encoded_at = Instant::now();
-            let BlockingFrameResult {
-                state: returned_state,
-                outcome,
-            } = result;
-            state = returned_state;
-            self.dimensions = state.prepared.dimensions;
-            match outcome? {
-                BlockingFrameOutcome::Cancelled | BlockingFrameOutcome::Closed => return Ok(()),
-                BlockingFrameOutcome::NoFrame { closed } => {
-                    if closed {
-                        return Ok(());
-                    }
-                }
-                BlockingFrameOutcome::AgeDropped => {
-                    self.statistics
-                        .update(|stats| stats.age_drops = stats.age_drops.saturating_add(1));
-                }
-                BlockingFrameOutcome::EncoderSkipped => {
-                    self.statistics.update(|stats| {
-                        stats.encoder_skips = stats.encoder_skips.saturating_add(1);
-                    });
-                }
-                BlockingFrameOutcome::Encoded {
-                    sequence,
-                    captured_at,
-                    encoded,
-                    mailbox_age,
-                    encode_started,
-                    act_injection_us,
-                } => {
-                    if encoded_at.saturating_duration_since(captured_at) > self.maximum_frame_age {
-                        // An encoded reference frame was not sent. Refresh the reference
-                        // chain so subsequent pictures do not depend on missing pixels.
-                        self.control.request_keyframe();
-                        self.statistics
-                            .update(|stats| stats.age_drops = stats.age_drops.saturating_add(1));
-                        continue;
-                    }
-                    let encoded_bytes = encoded.len();
-                    let sample = Sample {
-                        data: Bytes::from(encoded),
-                        duration: self.frame_duration,
-                        ..Sample::new(captured_at)
-                    };
-                    tokio::select! {
-                        () = cancellation.cancelled() => return Ok(()),
-                        result = self.track.write_sample(
-                            self.ssrc,
-                            self.payload_type,
-                            &sample,
-                            &[],
-                        ) => result.map_err(|error| RealtimeVideoError::Transport(error.to_string()))?,
-                    }
-                    let submitted_at = Instant::now();
-                    self.statistics.update(|stats| {
-                        stats.sent_frames = stats.sent_frames.saturating_add(1);
-                        if stats.recent_timings.len() == 256 {
-                            stats.recent_timings.pop_front();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let control = self.control.clone();
+        let worker_control = control.clone();
+        let worker_cancellation = cancellation.child_token();
+        // Declare `guard` BEFORE `encoded_rx` so reverse drop order on future
+        // abort/panic ALWAYS drops `encoded_rx` first (unblocking any
+        // `encoded_tx.blocking_send(...)`) before `guard` joins the worker.
+        let mut guard = VideoSenderThreadGuard {
+            stop,
+            control,
+            worker_cancel: worker_cancellation.clone(),
+            join: None,
+        };
+        let (encoded_tx, mut encoded_rx) = tokio::sync::mpsc::channel::<
+            Result<EncodedVideoPacket, RealtimeVideoError>,
+        >(ENCODED_VIDEO_QUEUE_DEPTH);
+        let mailbox = Arc::clone(&self.mailbox);
+        let statistics = Arc::clone(&self.statistics);
+        let maximum_pixels = self.maximum_pixels;
+        let maximum_frame_age = self.maximum_frame_age;
+        let frame_duration = self.frame_duration;
+        let started_at = self.started_at;
+
+        let handle = std::thread::Builder::new()
+            .name("multicu-video-encoder".into())
+            .spawn(move || {
+                while !worker_stop.load(Ordering::Acquire) && !worker_cancellation.is_cancelled() {
+                    let outcome = blocking_frame_cycle(
+                        &mut state,
+                        &mailbox,
+                        &statistics,
+                        &worker_control,
+                        maximum_pixels,
+                        maximum_frame_age,
+                        frame_duration,
+                        started_at,
+                        &worker_cancellation,
+                    );
+                    match outcome {
+                        Ok(BlockingFrameOutcome::Cancelled | BlockingFrameOutcome::Closed) => {
+                            return;
                         }
-                        stats.recent_timings.push_back(VideoFrameTiming {
-                            sequence,
-                            mailbox_age,
-                            encode_wall_time: encoded_at.saturating_duration_since(encode_started),
-                            transport_write_time: submitted_at
-                                .saturating_duration_since(encoded_at),
-                            capture_to_submit: submitted_at.saturating_duration_since(captured_at),
-                            encoded_bytes,
-                        });
-                        if let Some(injected) = act_injection_us {
-                            if stats.act_to_change_ns.len() == 256 {
-                                stats.act_to_change_ns.pop_front();
+                        Ok(BlockingFrameOutcome::NoFrame { closed }) => {
+                            if closed {
+                                return;
                             }
-                            // µs -> ns so the sample shares the nanosecond
-                            // percentile path of the other timings.
-                            stats.act_to_change_ns.push_back(
-                                instant_to_micros(submitted_at).saturating_sub(injected) * 1_000,
-                            );
                         }
-                    });
+                        Ok(BlockingFrameOutcome::AgeDropped) => {
+                            statistics.inc_age_drops();
+                        }
+                        Ok(BlockingFrameOutcome::EncoderSkipped) => {
+                            statistics.inc_encoder_skips();
+                        }
+                        Ok(BlockingFrameOutcome::Encoded {
+                            sequence,
+                            captured_at,
+                            encoded,
+                            mailbox_age,
+                            encode_started,
+                            act_injection_us,
+                        }) => {
+                            let packet = EncodedVideoPacket {
+                                sequence,
+                                captured_at,
+                                encoded,
+                                mailbox_age,
+                                encode_started,
+                                encoded_at: Instant::now(),
+                                act_injection_us,
+                            };
+                            if encoded_tx.blocking_send(Ok(packet)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = encoded_tx.blocking_send(Err(error));
+                            return;
+                        }
+                    }
                 }
+            })
+            .map_err(|error| RealtimeVideoError::BlockingTask(error.to_string()))?;
+        guard.join = Some(handle);
+
+        let result = loop {
+            let received = tokio::select! {
+                () = cancellation.cancelled() => break Ok(()),
+                item = encoded_rx.recv() => item,
+            };
+            let Some(item) = received else {
+                break Ok(());
+            };
+            let packet = match item {
+                Ok(packet) => packet,
+                Err(error) => break Err(error),
+            };
+            if packet.encoded_at.saturating_duration_since(packet.captured_at)
+                > self.maximum_frame_age
+            {
+                // An encoded reference frame was not sent. Refresh the reference
+                // chain so subsequent pictures do not depend on missing pixels.
+                self.control.request_keyframe();
+                self.statistics.inc_age_drops();
+                continue;
             }
-        }
+            let encoded_bytes = packet.encoded.len();
+            let sample = Sample {
+                data: Bytes::from(packet.encoded),
+                duration: self.frame_duration,
+                ..Sample::new(packet.captured_at)
+            };
+            let write_res = tokio::select! {
+                () = cancellation.cancelled() => break Ok(()),
+                result = self.track.write_sample(
+                    self.ssrc,
+                    self.payload_type,
+                    &sample,
+                    &[],
+                ) => result,
+            };
+            if let Err(error) = write_res {
+                break Err(RealtimeVideoError::Transport(error.to_string()));
+            }
+            let submitted_at = Instant::now();
+            let act_ns = packet
+                .act_injection_us
+                .map(|injected| instant_to_micros(submitted_at).saturating_sub(injected) * 1_000);
+            self.statistics.record_sent(
+                VideoFrameTiming {
+                    sequence: packet.sequence,
+                    mailbox_age: packet.mailbox_age,
+                    encode_wall_time: packet
+                        .encoded_at
+                        .saturating_duration_since(packet.encode_started),
+                    transport_write_time: submitted_at.saturating_duration_since(packet.encoded_at),
+                    capture_to_submit: submitted_at.saturating_duration_since(packet.captured_at),
+                    encoded_bytes,
+                },
+                act_ns,
+            );
+        };
+
+        // Drop receiver before joining so any blocked `blocking_send` unblocks.
+        drop(encoded_rx);
+        guard.stop.store(true, Ordering::Release);
+        guard.control.wake_waiters();
+        let _ = tokio::task::spawn_blocking(move || guard.stop_and_join()).await;
+        result
     }
 
     #[cfg(test)]
@@ -569,16 +679,14 @@ impl RealtimeVideoSender {
         let encoded = encoded?;
         let encoded_at = Instant::now();
         if encoded.encoded.is_empty() {
-            self.statistics
-                .update(|stats| stats.encoder_skips = stats.encoder_skips.saturating_add(1));
+            self.statistics.inc_encoder_skips();
             return Ok(());
         }
         if snapshot.age_at(encoded_at) > self.maximum_frame_age {
             // An encoded reference frame was not sent. Refresh the reference
             // chain so subsequent pictures do not depend on missing pixels.
             self.control.request_keyframe();
-            self.statistics
-                .update(|stats| stats.age_drops = stats.age_drops.saturating_add(1));
+            self.statistics.inc_age_drops();
             return Ok(());
         }
         let encoded_bytes = encoded.encoded.len();
@@ -596,20 +704,17 @@ impl RealtimeVideoSender {
             .await
             .map_err(|error| RealtimeVideoError::Transport(error.to_string()))?;
         let submitted_at = Instant::now();
-        self.statistics.update(|stats| {
-            stats.sent_frames = stats.sent_frames.saturating_add(1);
-            if stats.recent_timings.len() == 256 {
-                stats.recent_timings.pop_front();
-            }
-            stats.recent_timings.push_back(VideoFrameTiming {
+        self.statistics.record_sent(
+            VideoFrameTiming {
                 sequence: snapshot.sequence,
                 mailbox_age: encoded.mailbox_age,
                 encode_wall_time: encoded_at.saturating_duration_since(encoded.encode_started),
                 transport_write_time: submitted_at.saturating_duration_since(encoded_at),
                 capture_to_submit: snapshot.age_at(submitted_at),
                 encoded_bytes,
-            });
-        });
+            },
+            None,
+        );
         Ok(())
     }
 }
@@ -635,9 +740,38 @@ struct BlockingFrameState {
     next_frame_at: Instant,
 }
 
-struct BlockingFrameResult {
-    state: Box<BlockingFrameState>,
-    outcome: Result<BlockingFrameOutcome, RealtimeVideoError>,
+struct EncodedVideoPacket {
+    sequence: u64,
+    captured_at: Instant,
+    encoded: Vec<u8>,
+    mailbox_age: Duration,
+    encode_started: Instant,
+    encoded_at: Instant,
+    act_injection_us: Option<u64>,
+}
+
+struct VideoSenderThreadGuard {
+    stop: Arc<AtomicBool>,
+    control: VideoSenderControl,
+    worker_cancel: CancellationToken,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VideoSenderThreadGuard {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.worker_cancel.cancel();
+        self.control.wake_waiters();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for VideoSenderThreadGuard {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
 }
 
 enum BlockingFrameOutcome {
@@ -711,9 +845,7 @@ fn blocking_frame_cycle(
         .sequence
         .saturating_sub(state.after_sequence.saturating_add(1));
     if overwritten > 0 {
-        statistics.update(|stats| {
-            stats.overwritten_frames = stats.overwritten_frames.saturating_add(overwritten);
-        });
+        statistics.add_overwritten(overwritten);
     }
     state.after_sequence = snapshot.sequence;
     if snapshot.age_at(Instant::now()) > maximum_frame_age {
@@ -789,6 +921,17 @@ fn wait_until_ready(
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        control
+            .0
+            .waiting_for_immediate
+            .store(true, Ordering::SeqCst);
+        if cancellation.is_cancelled() {
+            control
+                .0
+                .waiting_for_immediate
+                .store(false, Ordering::Release);
+            return false;
+        }
         if !control.take_immediate_frame() {
             let _ = control
                 .0
@@ -797,6 +940,10 @@ fn wait_until_ready(
                 .wait_timeout(guard, wait)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        control
+            .0
+            .waiting_for_immediate
+            .store(false, Ordering::Release);
     }
 }
 
@@ -1384,6 +1531,126 @@ mod tests {
         let (ready, elapsed) = waiter.join().unwrap();
         assert!(!ready);
         assert!(elapsed < Duration::from_secs(1), "cancel took {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn persistent_video_sender_cancels_cleanly_and_joins_worker() -> Result<(), Box<dyn Error>> {
+        use rtc::{
+            media_stream::MediaStreamTrack,
+            rtp_transceiver::rtp_sender::{
+                RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+            },
+        };
+
+        let track = Arc::new(TrackLocalStaticSample::new(
+            Instant::now(),
+            MediaStreamTrack::new(
+                "test-stream-cancel".into(),
+                "test-video-cancel".into(),
+                "video".into(),
+                RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(7),
+                        ..Default::default()
+                    },
+                    codec: RTCRtpCodec {
+                        mime_type: "video/H264".into(),
+                        clock_rate: VIDEO_CLOCK_RATE,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+            ),
+        )?);
+        let mailbox = Arc::new(LatestFrameMailbox::new(64 * 64));
+        let sender = RealtimeVideoSender::new(
+            Arc::clone(&mailbox),
+            track,
+            7,
+            102,
+            64 * 64,
+            Duration::from_millis(33),
+            Duration::from_millis(150),
+        )?;
+        let token = CancellationToken::new();
+        let run_token = token.clone();
+        let task = tokio::spawn(async move { sender.run(run_token).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        token.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(1), task).await??;
+        assert!(res.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aborting_video_sender_while_channel_full_does_not_deadlock()
+    -> Result<(), Box<dyn Error>> {
+        use crate::backend::Frame;
+        use rtc::{
+            media_stream::MediaStreamTrack,
+            rtp_transceiver::rtp_sender::{
+                RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+            },
+        };
+
+        let track = Arc::new(TrackLocalStaticSample::new(
+            Instant::now(),
+            MediaStreamTrack::new(
+                "test-stream-abort".into(),
+                "test-video-abort".into(),
+                "video".into(),
+                RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(8),
+                        ..Default::default()
+                    },
+                    codec: RTCRtpCodec {
+                        mime_type: "video/H264".into(),
+                        clock_rate: VIDEO_CLOCK_RATE,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+            ),
+        )?);
+        let mailbox = Arc::new(LatestFrameMailbox::new(64 * 64));
+        let sender = RealtimeVideoSender::new(
+            Arc::clone(&mailbox),
+            track,
+            8,
+            102,
+            64 * 64,
+            Duration::from_millis(1),
+            Duration::from_secs(5),
+        )?;
+        let token = CancellationToken::new();
+        let mut fut = Box::pin(sender.run(token.clone()));
+        // Poll once to spawn `multicu-video-encoder`, then stop polling so the
+        // bounded channel fills up while the worker tries `blocking_send`.
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        for step in 0..8u8 {
+            let _ = mailbox.publish(
+                Frame {
+                    width: 32,
+                    height: 32,
+                    bgra: [step.wrapping_mul(31), 20, 230, 255].repeat(32 * 32),
+                },
+                Instant::now(),
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Dropping `fut` directly without cancelling `token` must drop
+        // `encoded_rx` BEFORE `guard` joins the worker thread (no deadlock).
+        let drop_done = tokio::task::spawn_blocking(move || drop(fut));
+        tokio::time::timeout(Duration::from_secs(2), drop_done)
+            .await
+            .expect("dropping video sender future timed out (deadlock)")?;
+        assert!(!token.is_cancelled());
+        Ok(())
     }
 
     #[test]
