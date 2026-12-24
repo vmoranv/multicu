@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::io::Cursor;
 use std::sync::{Arc, OnceLock};
 
@@ -72,6 +73,13 @@ impl ComputerServer {
     /// built-in default.
     pub fn with_listen_address(mut self, listen_address: impl Into<String>) -> Self {
         self.listen_address = Some(Arc::from(listen_address.into()));
+        self
+    }
+
+    /// Share a pre-allocated listen address string across HTTP sessions with
+    /// zero per-session heap allocations.
+    pub fn with_listen_address_shared(mut self, listen_address: Arc<str>) -> Self {
+        self.listen_address = Some(listen_address);
         self
     }
 
@@ -155,6 +163,7 @@ struct RealtimeObserveRequest {
     format: ObservationFormat,
 }
 
+#[cfg(feature = "realtime")]
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ObservationFormat {
@@ -540,15 +549,20 @@ fn observation_blocks(observation: crate::realtime::session::SessionObservation)
         source_height: u32,
     }
     let mut content = Vec::with_capacity(3);
-    content.push(ContentBlock::text(
-        serde_json::to_string(&ObservationBlockMeta {
+    let mut meta_buf = Vec::with_capacity(192);
+    serde_json::to_writer(
+        &mut meta_buf,
+        &ObservationBlockMeta {
             observation_id: &observation.observation_id,
             width: observation.width,
             height: observation.height,
             source_width: observation.source_width,
             source_height: observation.source_height,
-        })
-        .expect("observation metadata is serializable"),
+        },
+    )
+    .expect("observation metadata is serializable");
+    content.push(ContentBlock::text(
+        String::from_utf8(meta_buf).expect("serde_json emits valid UTF-8"),
     ));
     content.push(ContentBlock::image(
         observation.image_base64,
@@ -580,12 +594,94 @@ enum ScreenshotWorkerResult {
     EncodeFailed(String),
 }
 
-fn encode_png_to_base64(width: u32, height: u32, mut bgra: Vec<u8>) -> Result<String, String> {
-    let png = encode_png_impl(width, height, &mut bgra)?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(png))
+const PNG_SCRATCH_MAX_RETAIN_BYTES: usize = 16 * 1024 * 1024;
+const PNG_SCRATCH_TRIM_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static PNG_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-fn encode_png_impl(width: u32, height: u32, bgra: &mut [u8]) -> Result<Vec<u8>, String> {
+#[inline]
+fn bgra_to_rgba_scalar(bgra: &mut [u8]) {
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn bgra_to_rgba_avx2(bgra: &mut [u8]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    // Swap byte 0 (B) and byte 2 (R) within every 4-byte pixel across both 128-bit lanes.
+    let mask = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+    );
+    let len = bgra.len();
+    let ptr = bgra.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 64 <= len {
+        unsafe {
+            let v0 = _mm256_loadu_si256(ptr.add(i).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(ptr.add(i + 32).cast::<__m256i>());
+            let s0 = _mm256_shuffle_epi8(v0, mask);
+            let s1 = _mm256_shuffle_epi8(v1, mask);
+            _mm256_storeu_si256(ptr.add(i).cast::<__m256i>(), s0);
+            _mm256_storeu_si256(ptr.add(i + 32).cast::<__m256i>(), s1);
+        }
+        i += 64;
+    }
+    while i + 32 <= len {
+        unsafe {
+            let v = _mm256_loadu_si256(ptr.add(i).cast::<__m256i>());
+            let s = _mm256_shuffle_epi8(v, mask);
+            _mm256_storeu_si256(ptr.add(i).cast::<__m256i>(), s);
+        }
+        i += 32;
+    }
+    if i < len {
+        bgra_to_rgba_scalar(&mut bgra[i..]);
+    }
+}
+
+#[inline]
+fn bgra_to_rgba_in_place(bgra: &mut [u8]) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if bgra.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check above confirmed AVX2 support on this CPU.
+            unsafe { bgra_to_rgba_avx2(bgra) };
+            return;
+        }
+    }
+    bgra_to_rgba_scalar(bgra);
+}
+
+fn encode_png_to_base64(width: u32, height: u32, mut bgra: Vec<u8>) -> Result<String, String> {
+    PNG_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        encode_png_into(width, height, &mut bgra, &mut scratch)?;
+        drop(bgra);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&*scratch);
+        if scratch.capacity() > PNG_SCRATCH_MAX_RETAIN_BYTES {
+            scratch.clear();
+            scratch.shrink_to(PNG_SCRATCH_TRIM_BYTES);
+        }
+        Ok(encoded)
+    })
+}
+
+fn encode_png_into(
+    width: u32,
+    height: u32,
+    bgra: &mut [u8],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     let expected = usize::try_from(width)
         .ok()
         .and_then(|width| width.checked_mul(height as usize))
@@ -594,13 +690,14 @@ fn encode_png_impl(width: u32, height: u32, bgra: &mut [u8]) -> Result<Vec<u8>, 
     if bgra.len() != expected {
         return Err("capture returned an invalid pixel buffer".into());
     }
-    // Swap channels in place so no full-frame RGBA copy is allocated.
-    for pixel in bgra.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+    // Swap channels in place using AVX2 when available (scalar fallback otherwise)
+    // so no full-frame RGBA copy is allocated.
+    bgra_to_rgba_in_place(bgra);
+    let initial_reserve = (64 + expected / 4).max(4096);
+    if out.capacity() < initial_reserve {
+        out.reserve(initial_reserve - out.len());
     }
-    // BGRA->RGBA + PNG needs the full pixel payload; reserve it once instead
-    // of growing the deflate stream's backing vector per block.
-    let mut output = Cursor::new(Vec::with_capacity(64 + expected + expected / 8));
+    let mut output = Cursor::new(out);
     {
         let mut encoder = png::Encoder::new(&mut output, width, height);
         encoder.set_color(png::ColorType::Rgba);
@@ -613,7 +710,69 @@ fn encode_png_impl(width: u32, height: u32, bgra: &mut [u8]) -> Result<Vec<u8>, 
             .write_image_data(bgra)
             .map_err(|error| error.to_string())?;
     }
-    Ok(output.into_inner())
+    Ok(())
+}
+
+#[cfg(test)]
+mod png_swizzle_tests {
+    use super::*;
+
+    fn pattern_bgra(width: u32, height: u32) -> Vec<u8> {
+        let pixels = (width as usize) * (height as usize);
+        let mut buf = Vec::with_capacity(pixels * 4);
+        for i in 0..pixels {
+            buf.push((i.wrapping_mul(3) & 0xff) as u8); // B
+            buf.push((i.wrapping_mul(7).wrapping_add(11) & 0xff) as u8); // G
+            buf.push((i.wrapping_mul(13).wrapping_add(29) & 0xff) as u8); // R
+            buf.push(0xfe); // A
+        }
+        buf
+    }
+
+    #[test]
+    fn avx2_bgra_to_rgba_matches_scalar_bit_for_bit_across_odd_small_and_large_sizes() {
+        let sizes: [(u32, u32); 11] = [
+            (1, 1),
+            (3, 1),
+            (7, 5),
+            (16, 16),
+            (64, 64),
+            (101, 73),
+            (160, 100),
+            (320, 200),
+            (640, 360),
+            (1366, 768),
+            (1919, 1079),
+        ];
+        for (w, h) in sizes {
+            let input = pattern_bgra(w, h);
+            let mut expected = input.clone();
+            bgra_to_rgba_scalar(&mut expected);
+            let mut actual = input;
+            bgra_to_rgba_in_place(&mut actual);
+            assert_eq!(actual, expected, "mismatch for {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn encode_png_to_base64_decodes_to_exact_rgba_pixels_across_sizes() {
+        for (w, h) in [(1, 1), (16, 16), (101, 73), (320, 200)] {
+            let input = pattern_bgra(w, h);
+            let mut expected_rgba = input.clone();
+            bgra_to_rgba_scalar(&mut expected_rgba);
+            let b64 = encode_png_to_base64(w, h, input).unwrap();
+            let png_bytes = base64::engine::general_purpose::STANDARD
+                .decode(&b64)
+                .unwrap();
+            let decoder = png::Decoder::new(Cursor::new(&png_bytes));
+            let mut reader = decoder.read_info().unwrap();
+            let mut decoded = vec![0u8; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut decoded).unwrap();
+            assert_eq!((info.width, info.height), (w, h));
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            assert_eq!(&decoded[..info.buffer_size()], expected_rgba.as_slice());
+        }
+    }
 }
 
 #[cfg(all(test, feature = "realtime"))]

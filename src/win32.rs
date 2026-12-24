@@ -56,6 +56,7 @@ const TITLE_STACK_CAPACITY: usize = 256;
 const TITLE_CAPACITY: usize = 4096;
 const MAX_TEXT_UTF16_UNITS: usize = 4096;
 const MAX_FRAME_PIXELS: u64 = 16_777_216;
+const MAX_CACHED_DIB_PIXELS: u64 = 4096 * 2160;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Win32ErrorKind {
@@ -147,18 +148,124 @@ impl Drop for DibBitmap {
     }
 }
 
-struct SelectedBitmap {
-    dc: HDC,
+struct CachedCaptureDib {
+    width: i32,
+    height: i32,
+    last_hwnd: isize,
+    // `bitmap` drops before `memory_dc` after `Drop::drop` restores `previous`.
+    bitmap: DibBitmap,
+    memory_dc: MemoryDc,
     previous: HGDIOBJ,
 }
 
-impl Drop for SelectedBitmap {
+impl CachedCaptureDib {
+    fn acquire_or_create(
+        hwnd: HWND,
+        width: i32,
+        height: i32,
+        byte_len: usize,
+        cache: Option<&Mutex<Option<Self>>>,
+    ) -> Result<Self, Win32Error> {
+        let cached = cache.and_then(|slot| slot.try_lock().ok().and_then(|mut guard| guard.take()));
+        match cached {
+            Some(mut existing) if existing.width == width && existing.height == height => {
+                if existing.last_hwnd != hwnd.0 as isize {
+                    // Zero the reusable DIB when switching windows of identical dimensions
+                    // so transparent/unpainted regions can never bleed pixels from a prior window.
+                    unsafe {
+                        slice::from_raw_parts_mut(existing.bitmap.bits.cast::<u8>(), byte_len)
+                            .fill(0);
+                    }
+                    existing.last_hwnd = hwnd.0 as isize;
+                }
+                Ok(existing)
+            }
+            _ => Self::new(hwnd, width, height),
+        }
+    }
+
+    fn new(hwnd: HWND, width: i32, height: i32) -> Result<Self, Win32Error> {
+        let memory_handle = unsafe { CreateCompatibleDC(None) };
+        let (memory_dc, _screen_dc) = if !memory_handle.0.is_null() {
+            (MemoryDc(memory_handle), None)
+        } else {
+            let screen_handle = unsafe { GetDC(Some(hwnd)) };
+            if screen_handle.0.is_null() {
+                return Err("GetDC returned a null handle".into());
+            }
+            let screen_dc = ScreenDc {
+                hwnd,
+                handle: screen_handle,
+            };
+            let handle = unsafe { CreateCompatibleDC(Some(screen_dc.handle)) };
+            if handle.0.is_null() {
+                return Err("CreateCompatibleDC returned a null handle".into());
+            }
+            (MemoryDc(handle), Some(screen_dc))
+        };
+
+        let bitmap_info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap_handle = unsafe {
+            CreateDIBSection(
+                Some(memory_dc.0),
+                &bitmap_info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            )
+        }
+        .map_err(|error| Win32Error::from(format!("CreateDIBSection failed: {error}")))?;
+        if bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(bitmap_handle.0));
+            }
+            return Err("CreateDIBSection returned a null pixel buffer".into());
+        }
+        let bitmap = DibBitmap {
+            handle: bitmap_handle,
+            bits,
+        };
+
+        let previous = unsafe { SelectObject(memory_dc.0, HGDIOBJ(bitmap.handle.0)) };
+        if previous.0.is_null() || previous.0 as isize == -1 {
+            return Err("SelectObject failed to select the capture bitmap".into());
+        }
+        Ok(Self {
+            width,
+            height,
+            last_hwnd: hwnd.0 as isize,
+            bitmap,
+            memory_dc,
+            previous,
+        })
+    }
+}
+
+impl Drop for CachedCaptureDib {
     fn drop(&mut self) {
         unsafe {
-            SelectObject(self.dc, self.previous);
+            SelectObject(self.memory_dc.0, self.previous);
         }
     }
 }
+
+// SAFETY: `CachedCaptureDib` owns an offscreen GDI memory DC and DIB section
+// that is exclusively owned when taken out of the cache Mutex and never shared
+// concurrently across threads.
+unsafe impl Send for CachedCaptureDib {}
 
 #[derive(Clone)]
 struct RawWindowInfo {
@@ -229,10 +336,13 @@ unsafe extern "system" fn collect_window(hwnd: HWND, parameter: LPARAM) -> BOOL 
 /// GPU-rendered, or otherwise incompatible applications may return a blank
 /// frame or report failure. It does not switch focus or capture the desktop.
 pub fn capture_window(hwnd_value: isize) -> Result<Frame, Win32Error> {
-    capture_window_hwnd(checked_hwnd(hwnd_value)?)
+    capture_window_hwnd_with_cache(checked_hwnd(hwnd_value)?, None)
 }
 
-fn capture_window_hwnd(hwnd: HWND) -> Result<Frame, Win32Error> {
+fn capture_window_hwnd_with_cache(
+    hwnd: HWND,
+    cache: Option<&Mutex<Option<CachedCaptureDib>>>,
+) -> Result<Frame, Win32Error> {
     let mut rect = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rect) }
         .map_err(|error| Win32Error::from(format!("GetClientRect failed: {error}")))?;
@@ -253,78 +363,36 @@ fn capture_window_hwnd(hwnd: HWND) -> Result<Frame, Win32Error> {
         ));
     }
 
-    let screen_handle = unsafe { GetDC(Some(hwnd)) };
-    if screen_handle.0.is_null() {
-        return Err("GetDC returned a null handle".into());
-    }
-    let screen_dc = ScreenDc {
-        hwnd,
-        handle: screen_handle,
-    };
-
-    let memory_handle = unsafe { CreateCompatibleDC(Some(screen_dc.handle)) };
-    if memory_handle.0.is_null() {
-        return Err("CreateCompatibleDC returned a null handle".into());
-    }
-    let memory_dc = MemoryDc(memory_handle);
-
-    let bitmap_info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits = std::ptr::null_mut();
-    let bitmap_handle = unsafe {
-        CreateDIBSection(
-            Some(screen_dc.handle),
-            &bitmap_info,
-            DIB_RGB_COLORS,
-            &mut bits,
-            None,
-            0,
-        )
-    }
-    .map_err(|error| Win32Error::from(format!("CreateDIBSection failed: {error}")))?;
-    if bits.is_null() {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(bitmap_handle.0));
-        }
-        return Err("CreateDIBSection returned a null pixel buffer".into());
-    }
-    let bitmap = DibBitmap {
-        handle: bitmap_handle,
-        bits,
-    };
-
-    let previous = unsafe { SelectObject(memory_dc.0, HGDIOBJ(bitmap.handle.0)) };
-    if previous.0.is_null() || previous.0 as isize == -1 {
-        return Err("SelectObject failed to select the capture bitmap".into());
-    }
-    let _selection = SelectedBitmap {
-        dc: memory_dc.0,
-        previous,
-    };
+    let byte_len = (pixels * 4) as usize;
+    let mut dib = CachedCaptureDib::acquire_or_create(hwnd, width, height, byte_len, cache)?;
 
     // PW_RENDERFULLCONTENT (0x2) is an undocumented compatibility flag; the
     // documented PrintWindow contract does not guarantee GPU/minimized output.
     let flags = PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | 2);
-    if !unsafe { PrintWindow(hwnd, memory_dc.0, flags) }.as_bool() {
+    let captured = unsafe { PrintWindow(hwnd, dib.memory_dc.0, flags) }.as_bool();
+    if !captured {
+        if pixels <= MAX_CACHED_DIB_PIXELS
+            && let Some(slot) = cache
+            && let Ok(mut guard) = slot.try_lock()
+        {
+            // Force a clean clear if reused after a failed PrintWindow.
+            dib.last_hwnd = 0;
+            *guard = Some(dib);
+        }
         return Err(Win32Error::new(
             Win32ErrorKind::CaptureFailed,
             "PrintWindow failed for the requested HWND",
         ));
     }
 
-    let byte_len = (pixels * 4) as usize;
-    // The DIB section owns this buffer; it remains valid until bitmap drops.
-    let bgra = unsafe { slice::from_raw_parts(bitmap.bits.cast::<u8>(), byte_len) }.to_vec();
+    // The DIB section owns this buffer; it remains valid while `dib` is alive.
+    let bgra = unsafe { slice::from_raw_parts(dib.bitmap.bits.cast::<u8>(), byte_len) }.to_vec();
+    if pixels <= MAX_CACHED_DIB_PIXELS
+        && let Some(slot) = cache
+        && let Ok(mut guard) = slot.try_lock()
+    {
+        *guard = Some(dib);
+    }
     Ok(Frame {
         width: width as u32,
         height: height as u32,
@@ -651,6 +719,7 @@ pub struct WindowsBackend {
     windows: Mutex<HashMap<WindowId, WindowIdentity>>,
     window_registry_update: Mutex<()>,
     window_property: std::sync::Arc<[u16]>,
+    capture_dib: Mutex<Option<CachedCaptureDib>>,
 }
 
 impl Default for WindowsBackend {
@@ -664,6 +733,7 @@ impl Default for WindowsBackend {
                 .chain(Some(0))
                 .collect::<Vec<_>>()
                 .into(),
+            capture_dib: Mutex::default(),
         }
     }
 }
@@ -956,7 +1026,8 @@ impl crate::backend::ComputerBackend for WindowsBackend {
 
     fn capture_window(&self, window_id: &WindowId) -> Result<Frame, BackendError> {
         self.with_window(window_id, |identity| {
-            capture_window_hwnd(HWND(identity.hwnd as *mut _)).map_err(BackendError::from)
+            capture_window_hwnd_with_cache(HWND(identity.hwnd as *mut _), Some(&self.capture_dib))
+                .map_err(BackendError::from)
         })
     }
 
@@ -1612,5 +1683,52 @@ mod touch_slot_tests {
         });
         assert_eq!(got3, second_bounds);
         assert_eq!(fetches, 2);
+    }
+
+    #[test]
+    fn cached_capture_dib_reuses_same_window_and_clears_when_switching_windows() {
+        use std::sync::Mutex;
+        use windows::Win32::Foundation::HWND;
+
+        let hwnd1 = HWND(0x1001 as *mut std::ffi::c_void);
+        let hwnd2 = HWND(0x2002 as *mut std::ffi::c_void);
+        let byte_len = 32 * 24 * 4;
+        let cache = Mutex::new(None);
+
+        let dib1 =
+            super::CachedCaptureDib::acquire_or_create(hwnd1, 32, 24, byte_len, Some(&cache))
+                .unwrap();
+        let first_bits = dib1.bitmap.bits as usize;
+        unsafe {
+            std::slice::from_raw_parts_mut(dib1.bitmap.bits.cast::<u8>(), byte_len).fill(0x5A);
+        }
+        *cache.lock().unwrap() = Some(dib1);
+
+        let dib1_again =
+            super::CachedCaptureDib::acquire_or_create(hwnd1, 32, 24, byte_len, Some(&cache))
+                .unwrap();
+        assert_eq!(dib1_again.bitmap.bits as usize, first_bits);
+        assert_eq!(dib1_again.last_hwnd, hwnd1.0 as isize);
+        *cache.lock().unwrap() = Some(dib1_again);
+
+        let dib2 =
+            super::CachedCaptureDib::acquire_or_create(hwnd2, 32, 24, byte_len, Some(&cache))
+                .unwrap();
+        assert_eq!(dib2.bitmap.bits as usize, first_bits);
+        assert_eq!(dib2.last_hwnd, hwnd2.0 as isize);
+        let cleared =
+            unsafe { std::slice::from_raw_parts(dib2.bitmap.bits.cast::<u8>(), byte_len) };
+        assert!(cleared.iter().all(|&b| b == 0));
+        *cache.lock().unwrap() = Some(dib2);
+
+        let dib3 = super::CachedCaptureDib::acquire_or_create(
+            hwnd2,
+            64,
+            16,
+            64 * 16 * 4,
+            Some(&cache),
+        )
+        .unwrap();
+        assert_eq!((dib3.width, dib3.height), (64, 16));
     }
 }

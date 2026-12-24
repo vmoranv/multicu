@@ -102,7 +102,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     #[cfg(all(windows, feature = "media-codecs"))]
     let shared_realtime = Arc::clone(&realtime);
-    let listen_text = address.to_string();
+    let listen_text: Arc<str> = Arc::from(address.to_string());
     // Loopback keeps the strict Host/Origin checks. Remote (opt-in) deployments
     // need the bind host (and/or MULTICU_ALLOWED_HOSTS) in the Host allowlist,
     // and remote clients may send an Origin header; MULTICU_ALLOWED_ORIGINS
@@ -148,12 +148,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         Arc::clone(&shared_application),
                         Arc::clone(&shared_realtime),
                     )
-                    .with_listen_address(listen_text.clone()))
+                    .with_listen_address_shared(Arc::clone(&listen_text)))
                 }
                 #[cfg(not(all(windows, feature = "media-codecs")))]
                 {
                     Ok(ComputerServer::new(Arc::clone(&shared_application))
-                        .with_listen_address(listen_text.clone()))
+                        .with_listen_address_shared(Arc::clone(&listen_text)))
                 }
             },
             Default::default(),
