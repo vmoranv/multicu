@@ -6,16 +6,20 @@
 //! must cite. A slow model cannot build a backlog because only one sample is
 //! produced per `interval` and the newest frame is always used.
 
-use std::collections::VecDeque;
+use std::cell::Cell;
+use std::marker::PhantomData;
 use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{Encoder, ImageBuffer, JpegColorType, rgb_to_ycbcr};
 
 use super::{FramePixels, LatestFrameMailbox};
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
 
 /// Sample rate of the mono PCM sent to the model (`input_audio` WAV).
 pub const AUDIO_MODEL_SAMPLE_RATE: u32 = 16_000;
@@ -61,14 +65,29 @@ pub struct ObservationDiffMeta {
     pub changed_bbox: Option<[u16; 4]>,
 }
 
+/// Format a 160-bit tile diff mask (`[u64; 3]`) into 48 lowercase ASCII hex
+/// characters with a single exact 48-byte allocation and zero `core::fmt` work.
+pub(crate) fn format_diff_mask_hex(mask: [u64; 3]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut raw = [0u8; 48];
+    for (word_idx, &word) in mask.iter().enumerate() {
+        let base = word_idx * 16;
+        for nibble in 0..16 {
+            let shift = 60 - nibble * 4;
+            raw[base + nibble] = HEX[((word >> shift) & 0xF) as usize];
+        }
+    }
+    let mut out = Vec::with_capacity(48);
+    out.extend_from_slice(&raw);
+    // SAFETY: `raw` is populated exclusively from ASCII hex bytes in `HEX`.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
 impl ObservationDiffMeta {
     /// Encode `diff_mask` as 48 lowercase hex characters (`mask[0]`, `mask[1]`,
     /// `mask[2]`).
     pub fn diff_mask_hex(&self) -> String {
-        format!(
-            "{:016x}{:016x}{:016x}",
-            self.diff_mask[0], self.diff_mask[1], self.diff_mask[2]
-        )
+        format_diff_mask_hex(self.diff_mask)
     }
 }
 
@@ -84,13 +103,83 @@ pub struct AudioObservationTap {
     window_samples: usize,
     silence_peak: u16,
     audio_source: Option<String>,
-    state: Mutex<AudioTapState>,
+    state: CachePadded<Mutex<AudioTapState>>,
 }
 
 struct AudioTapState {
-    ring: VecDeque<i16>,
+    /// Fixed-length contiguous circular ring buffer (`ring.len() == window_samples`).
+    ring: Vec<i16>,
+    head: usize,
+    len: usize,
     pending: [i16; 2],
     pending_len: u8,
+}
+
+impl AudioTapState {
+    fn new(window_samples: usize) -> Self {
+        Self {
+            ring: vec![0; window_samples],
+            head: 0,
+            len: 0,
+            pending: [0; 2],
+            pending_len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_sample(&mut self, sample: i16) {
+        let cap = self.ring.len();
+        let mut write_idx = self.head + self.len;
+        if write_idx >= cap {
+            write_idx -= cap;
+        }
+        self.ring[write_idx] = sample;
+        if self.len == cap {
+            self.head += 1;
+            if self.head == cap {
+                self.head = 0;
+            }
+        } else {
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn as_slices(&self) -> (&[i16], &[i16]) {
+        if self.len == 0 {
+            return (&[], &[]);
+        }
+        let cap = self.ring.len();
+        let end = self.head + self.len;
+        if end <= cap {
+            (&self.ring[self.head..end], &[])
+        } else {
+            (&self.ring[self.head..cap], &self.ring[..end - cap])
+        }
+    }
+
+    fn resize_window(&mut self, new_cap: usize) {
+        let mut next = vec![0i16; new_cap];
+        let keep = self.len.min(new_cap);
+        if keep > 0 {
+            let skip = self.len - keep;
+            let (s1, s2) = self.as_slices();
+            if skip < s1.len() {
+                let take1 = (s1.len() - skip).min(keep);
+                next[..take1].copy_from_slice(&s1[skip..skip + take1]);
+                if take1 < keep {
+                    let take2 = keep - take1;
+                    next[take1..take1 + take2].copy_from_slice(&s2[..take2]);
+                }
+            } else {
+                let s2_skip = skip - s1.len();
+                next[..keep].copy_from_slice(&s2[s2_skip..s2_skip + keep]);
+            }
+        }
+        self.ring = next;
+        self.head = 0;
+        self.len = keep;
+    }
 }
 
 impl Default for AudioObservationTap {
@@ -108,11 +197,7 @@ impl AudioObservationTap {
             window_samples,
             silence_peak: AUDIO_DEFAULT_SILENCE_PEAK,
             audio_source: None,
-            state: Mutex::new(AudioTapState {
-                ring: VecDeque::with_capacity(window_samples),
-                pending: [0; 2],
-                pending_len: 0,
-            }),
+            state: CachePadded(Mutex::new(AudioTapState::new(window_samples))),
         }
     }
 
@@ -125,14 +210,8 @@ impl AudioObservationTap {
         let clamped = window_ms.clamp(AUDIO_MIN_WINDOW_MS, AUDIO_MAX_WINDOW_MS);
         let window_samples = (AUDIO_MODEL_SAMPLE_RATE as usize * clamped as usize / 1000).max(1);
         self.window_samples = window_samples;
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.ring.len() > window_samples {
-            let drop_n = guard.ring.len() - window_samples;
-            guard.ring.drain(..drop_n);
-        } else if guard.ring.capacity() < window_samples {
-            let additional = window_samples - guard.ring.len();
-            guard.ring.reserve(additional);
-        }
+        let mut guard = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.resize_window(window_samples);
         drop(guard);
         self
     }
@@ -163,101 +242,154 @@ impl AudioObservationTap {
         if samples.len() < 2 {
             return;
         }
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let AudioTapState {
-            ring,
-            pending,
-            pending_len,
-        } = &mut *guard;
-        let cap = self.window_samples;
-        let push_sample = |ring: &mut VecDeque<i16>, sample: i16| {
-            if ring.len() == cap {
-                ring.pop_front();
-            }
-            ring.push_back(sample);
-        };
-
+        let mut guard = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut iter = samples.as_chunks::<2>().0;
-        if *pending_len > 0 {
-            let need = (3 - usize::from(*pending_len)).min(iter.len());
+        if guard.pending_len > 0 {
+            let need = (3 - usize::from(guard.pending_len)).min(iter.len());
             for pair in &iter[..need] {
                 let mono = ((i32::from(pair[0]) + i32::from(pair[1])) / 2) as i16;
-                pending[usize::from(*pending_len)] = mono;
-                *pending_len += 1;
-                if *pending_len == 3 {
-                    let sum = i32::from(pending[0]) + i32::from(pending[1]) + i32::from(mono);
-                    push_sample(ring, (sum / 3) as i16);
-                    *pending_len = 0;
+                let idx = usize::from(guard.pending_len);
+                if idx < 2 {
+                    guard.pending[idx] = mono;
+                }
+                guard.pending_len += 1;
+                if guard.pending_len == 3 {
+                    let sum =
+                        i32::from(guard.pending[0]) + i32::from(guard.pending[1]) + i32::from(mono);
+                    guard.push_sample((sum / 3) as i16);
+                    guard.pending_len = 0;
                     break;
                 }
             }
             iter = &iter[need..];
         }
 
-        let (triples, rem) = iter.as_chunks::<3>();
+        let (mut triples, rem) = iter.as_chunks::<3>();
         if !triples.is_empty() {
-            let total = ring.len().saturating_add(triples.len());
-            if total > cap {
-                let drop_n = (total - cap).min(ring.len());
-                ring.drain(..drop_n);
+            let cap = guard.ring.len();
+            if triples.len() >= cap {
+                triples = &triples[triples.len() - cap..];
+                guard.head = 0;
+                guard.len = 0;
             }
             for t in triples {
                 let m0 = (i32::from(t[0][0]) + i32::from(t[0][1])) / 2;
                 let m1 = (i32::from(t[1][0]) + i32::from(t[1][1])) / 2;
                 let m2 = (i32::from(t[2][0]) + i32::from(t[2][1])) / 2;
-                push_sample(ring, ((m0 + m1 + m2) / 3) as i16);
+                guard.push_sample(((m0 + m1 + m2) / 3) as i16);
             }
         }
         for pair in rem {
             let mono = ((i32::from(pair[0]) + i32::from(pair[1])) / 2) as i16;
-            pending[usize::from(*pending_len)] = mono;
-            *pending_len += 1;
+            let idx = usize::from(guard.pending_len);
+            guard.pending[idx] = mono;
+            guard.pending_len += 1;
         }
     }
 
     /// Render the newest window as WAV, or `None` when empty/silent.
     pub fn snapshot_wav(&self) -> Option<Vec<u8>> {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.ring.is_empty() {
+        let guard = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.len == 0 {
             return None;
         }
-        let (s1, s2) = guard.ring.as_slices();
-        let mut peak = 0i16;
-        for &sample in s1 {
-            peak = peak.max(sample.saturating_abs());
-        }
-        for &sample in s2 {
-            peak = peak.max(sample.saturating_abs());
-        }
+        let (s1, s2) = guard.as_slices();
+        let peak = peak_abs_i16(s1).max(peak_abs_i16(s2));
         if i32::from(peak) < i32::from(self.silence_peak) {
             return None;
         }
-        let data_len = guard.ring.len() * 2;
+        let data_len = guard.len * 2;
+        let mut header = [0u8; 44];
+        header[0..4].copy_from_slice(b"RIFF");
+        header[4..8].copy_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        header[8..12].copy_from_slice(b"WAVE");
+        header[12..16].copy_from_slice(b"fmt ");
+        header[16..20].copy_from_slice(&16u32.to_le_bytes());
+        header[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+        header[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
+        header[24..28].copy_from_slice(&AUDIO_MODEL_SAMPLE_RATE.to_le_bytes());
+        header[28..32].copy_from_slice(&(AUDIO_MODEL_SAMPLE_RATE * 2).to_le_bytes());
+        header[32..34].copy_from_slice(&2u16.to_le_bytes());
+        header[34..36].copy_from_slice(&16u16.to_le_bytes());
+        header[36..40].copy_from_slice(b"data");
+        header[40..44].copy_from_slice(&(data_len as u32).to_le_bytes());
+
         let mut wav = Vec::with_capacity(44 + data_len);
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
-        wav.extend_from_slice(b"WAVE");
-        wav.extend_from_slice(b"fmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
-        wav.extend_from_slice(&AUDIO_MODEL_SAMPLE_RATE.to_le_bytes());
-        wav.extend_from_slice(&(AUDIO_MODEL_SAMPLE_RATE * 2).to_le_bytes());
-        wav.extend_from_slice(&2u16.to_le_bytes());
-        wav.extend_from_slice(&16u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&(data_len as u32).to_le_bytes());
-        let pcm_at = wav.len();
-        wav.resize(pcm_at + data_len, 0);
-        let (dst1, dst2) = wav[pcm_at..].split_at_mut(s1.len() * 2);
-        for (destination, &sample) in dst1.as_chunks_mut::<2>().0.iter_mut().zip(s1) {
-            *destination = sample.to_le_bytes();
+        wav.extend_from_slice(&header);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `i16` has no padding bytes and on little-endian targets
+            // its in-memory layout is identical to `i16::to_le_bytes()`.
+            let b1 = unsafe { std::slice::from_raw_parts(s1.as_ptr().cast::<u8>(), s1.len() * 2) };
+            let b2 = unsafe { std::slice::from_raw_parts(s2.as_ptr().cast::<u8>(), s2.len() * 2) };
+            wav.extend_from_slice(b1);
+            wav.extend_from_slice(b2);
         }
-        for (destination, &sample) in dst2.as_chunks_mut::<2>().0.iter_mut().zip(s2) {
-            *destination = sample.to_le_bytes();
+        #[cfg(not(target_endian = "little"))]
+        {
+            for &sample in s1 {
+                wav.extend_from_slice(&sample.to_le_bytes());
+            }
+            for &sample in s2 {
+                wav.extend_from_slice(&sample.to_le_bytes());
+            }
         }
         Some(wav)
     }
+}
+
+/// Compute `max(sample.saturating_abs())` over `samples`, using AVX2 when
+/// available and falling back to scalar for short slices or non-AVX2 hosts.
+#[inline]
+fn peak_abs_i16(samples: &[i16]) -> i16 {
+    #[cfg(target_arch = "x86_64")]
+    if samples.len() >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability was checked immediately above.
+        return unsafe { peak_abs_i16_avx2(samples) };
+    }
+    peak_abs_i16_scalar(samples)
+}
+
+#[inline]
+fn peak_abs_i16_scalar(samples: &[i16]) -> i16 {
+    let mut peak = 0i16;
+    for &sample in samples {
+        peak = peak.max(sample.saturating_abs());
+    }
+    peak
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn peak_abs_i16_avx2(samples: &[i16]) -> i16 {
+    use std::arch::x86_64::{
+        __m256i, _mm_extract_epi16, _mm_max_epu16, _mm_srli_si128, _mm256_abs_epi16,
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_max_epu16,
+        _mm256_min_epu16, _mm256_set1_epi16, _mm256_setzero_si256,
+    };
+    let max_pos = _mm256_set1_epi16(i16::MAX);
+    let mut acc = _mm256_setzero_si256();
+    let (chunks, rem) = samples.as_chunks::<16>();
+    for chunk in chunks {
+        // SAFETY: `chunk` contains 16 initialized `i16` values (32 bytes).
+        let v = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>()) };
+        // `_mm256_abs_epi16(i16::MIN)` produces `0x8000` (32768u16); clamping
+        // via unsigned min with `32767` maps it to `i16::MAX`, matching
+        // `i16::saturating_abs()` bit-for-bit.
+        let abs = _mm256_min_epu16(_mm256_abs_epi16(v), max_pos);
+        acc = _mm256_max_epu16(acc, abs);
+    }
+    let hi = _mm256_extracti128_si256::<1>(acc);
+    let lo = _mm256_castsi256_si128(acc);
+    let mut m = _mm_max_epu16(lo, hi);
+    m = _mm_max_epu16(m, _mm_srli_si128::<8>(m));
+    m = _mm_max_epu16(m, _mm_srli_si128::<4>(m));
+    m = _mm_max_epu16(m, _mm_srli_si128::<2>(m));
+    let mut peak = _mm_extract_epi16::<0>(m) as i16;
+    for &sample in rem {
+        peak = peak.max(sample.saturating_abs());
+    }
+    peak
 }
 
 /// Configuration for the model observation sampler.
@@ -342,10 +474,10 @@ pub struct SamplerSnapshot {
 
 #[derive(Default)]
 struct SamplerScratch {
-    rgb: Vec<u8>,
     curr_luma: Vec<u8>,
-    x_offsets: Vec<usize>,
+    x_offsets: Vec<i32>,
     x_offsets_dims: (u32, u32),
+    last_jpeg_len: usize,
 }
 
 struct SamplerState {
@@ -357,12 +489,8 @@ struct SamplerState {
     scratch: SamplerScratch,
 }
 
-/// Latest-frame mailbox + pacing gate + JPEG encode. Only one sample is kept.
-pub struct ObservationSampler {
-    mailbox: Arc<LatestFrameMailbox>,
-    config: Mutex<SamplerConfig>,
-    state: Mutex<SamplerState>,
-    audio: Option<Arc<AudioObservationTap>>,
+#[repr(align(64))]
+struct SamplerCounters {
     sampled: AtomicU64,
     stale_drops: AtomicU64,
     encode_errors: AtomicU64,
@@ -373,21 +501,9 @@ pub struct ObservationSampler {
     encode_count: AtomicU64,
 }
 
-impl ObservationSampler {
-    pub fn new(mailbox: Arc<LatestFrameMailbox>, config: SamplerConfig) -> Self {
-        let now = Instant::now();
+impl SamplerCounters {
+    fn new() -> Self {
         Self {
-            mailbox,
-            config: Mutex::new(config),
-            state: Mutex::new(SamplerState {
-                last_sample: now.checked_sub(config.interval).unwrap_or(now),
-                prev_luma: Vec::new(),
-                prev_dims: (0, 0),
-                prev_observation_id: None,
-                last_keyframe_at: None,
-                scratch: SamplerScratch::default(),
-            }),
-            audio: None,
             sampled: AtomicU64::new(0),
             stale_drops: AtomicU64::new(0),
             encode_errors: AtomicU64::new(0),
@@ -396,6 +512,35 @@ impl ObservationSampler {
             latest_id: AtomicU64::new(0),
             encode_ns_total: AtomicU64::new(0),
             encode_count: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Latest-frame mailbox + pacing gate + JPEG encode. Only one sample is kept.
+pub struct ObservationSampler {
+    mailbox: Arc<LatestFrameMailbox>,
+    audio: Option<Arc<AudioObservationTap>>,
+    config: CachePadded<Mutex<SamplerConfig>>,
+    state: CachePadded<Mutex<SamplerState>>,
+    counters: SamplerCounters,
+}
+
+impl ObservationSampler {
+    pub fn new(mailbox: Arc<LatestFrameMailbox>, config: SamplerConfig) -> Self {
+        let now = Instant::now();
+        Self {
+            mailbox,
+            audio: None,
+            config: CachePadded(Mutex::new(config)),
+            state: CachePadded(Mutex::new(SamplerState {
+                last_sample: now.checked_sub(config.interval).unwrap_or(now),
+                prev_luma: Vec::new(),
+                prev_dims: (0, 0),
+                prev_observation_id: None,
+                last_keyframe_at: None,
+                scratch: SamplerScratch::default(),
+            })),
+            counters: SamplerCounters::new(),
         }
     }
 
@@ -407,12 +552,12 @@ impl ObservationSampler {
     }
 
     pub fn config(&self) -> SamplerConfig {
-        *self.config.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.config.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Inference-side tuning: change the pacing interval and/or target size.
     pub fn set_pacing(&self, interval: Option<Duration>, target: Option<(u32, u32)>) {
-        let mut config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut config = self.config.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(interval) = interval {
             config.interval = interval.max(Duration::from_millis(20));
         }
@@ -432,6 +577,7 @@ impl ObservationSampler {
     /// Return the elapsed time since the last sample was attempted.
     pub fn since_last_sample(&self) -> Duration {
         self.state
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .last_sample
@@ -441,7 +587,7 @@ impl ObservationSampler {
     /// Test/benchmark hook: move the pacing clock back as if the last sample
     /// happened `elapsed` ago.
     pub fn backdate(&self, elapsed: Duration) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.last_sample = Instant::now()
             .checked_sub(elapsed)
             .unwrap_or_else(Instant::now);
@@ -451,37 +597,53 @@ impl ObservationSampler {
     /// is fresh; returns `None` when the caller should wait.
     pub fn try_sample(&self, now: Instant) -> Option<Observation> {
         let config = self.config();
-        {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut scratch, mut prev_luma, prev_dims, prev_observation_id, heartbeat_due) = {
+            let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
             if now.duration_since(state.last_sample) < config.interval {
                 return None;
             }
-            // Claim the pacing slot before releasing the lock so concurrent
-            // callers back off immediately instead of blocking behind this
-            // sample's mailbox read and JPEG encode.
+            // Claim the pacing slot and take reusable buffers before releasing
+            // the lock so concurrent callers back off immediately and encoding
+            // + tile diffing execute completely lock-free.
             state.last_sample = now;
-        }
+            let heartbeat_due = state.last_keyframe_at.is_none_or(|last| {
+                now.saturating_duration_since(last)
+                    >= Duration::from_millis(DIFF_DEFAULT_HEARTBEAT_MS)
+            });
+            (
+                std::mem::take(&mut state.scratch),
+                std::mem::take(&mut state.prev_luma),
+                state.prev_dims,
+                state.prev_observation_id,
+                heartbeat_due,
+            )
+        };
+        let restore_state = |scratch: SamplerScratch, prev_luma: Vec<u8>| {
+            let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+            state.scratch = scratch;
+            if state.prev_luma.is_empty() {
+                state.prev_luma = prev_luma;
+            }
+        };
         let Some(snapshot) = self.mailbox.latest() else {
-            self.empty.fetch_add(1, Ordering::Relaxed);
+            restore_state(scratch, prev_luma);
+            self.counters.empty.fetch_add(1, Ordering::Relaxed);
             return None;
         };
         if snapshot.age_at(now) > config.max_frame_age {
             self.mailbox.recycle_pixels(snapshot.pixels);
-            self.stale_drops.fetch_add(1, Ordering::Relaxed);
+            restore_state(scratch, prev_luma);
+            self.counters.stale_drops.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let (source_width, source_height) = snapshot.pixels.dimensions();
-        let (width, height) = (source_width, source_height);
-        if u64::from(width) * u64::from(height) > config.max_pixels {
+        if u64::from(source_width) * u64::from(source_height) > config.max_pixels {
             self.mailbox.recycle_pixels(snapshot.pixels);
-            self.encode_errors.fetch_add(1, Ordering::Relaxed);
+            restore_state(scratch, prev_luma);
+            self.counters.encode_errors.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let encode_started = Instant::now();
-        let mut scratch = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            std::mem::take(&mut state.scratch)
-        };
         let encoded = encode_snapshot_jpeg_with_luma(
             &snapshot.pixels,
             config.target,
@@ -496,41 +658,38 @@ impl ObservationSampler {
         let captured_at = snapshot.captured_at;
         self.mailbox.recycle_pixels(snapshot.pixels);
         let Ok((width, height, jpeg)) = encoded else {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.scratch = scratch;
-            self.encode_errors.fetch_add(1, Ordering::Relaxed);
+            restore_state(scratch, prev_luma);
+            self.counters.encode_errors.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        let diff = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let heartbeat_due = state.last_keyframe_at.is_none_or(|last| {
-                now.saturating_duration_since(last)
-                    >= Duration::from_millis(DIFF_DEFAULT_HEARTBEAT_MS)
-            });
-            let meta = compute_tile_diff(
-                &scratch.curr_luma,
-                &state.prev_luma,
-                (width, height),
-                state.prev_dims,
-                state.prev_observation_id,
-                heartbeat_due,
-                DIFF_DEFAULT_DELTA_THRESH,
-                DIFF_DEFAULT_MIN_CHANGED_PIXELS,
-            );
-            // Swap buffers instead of freeing/re-allocating luma planes each sample.
-            std::mem::swap(&mut state.prev_luma, &mut scratch.curr_luma);
+        let diff = compute_tile_diff(
+            &scratch.curr_luma,
+            &prev_luma,
+            (width, height),
+            prev_dims,
+            prev_observation_id,
+            heartbeat_due,
+            DIFF_DEFAULT_DELTA_THRESH,
+            DIFF_DEFAULT_MIN_CHANGED_PIXELS,
+        );
+        // Swap buffers instead of freeing/re-allocating luma planes each sample.
+        std::mem::swap(&mut prev_luma, &mut scratch.curr_luma);
+        {
+            let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+            state.prev_luma = prev_luma;
             state.scratch = scratch;
             state.prev_dims = (width, height);
             state.prev_observation_id = Some(sequence);
-            if meta.is_keyframe {
+            if diff.is_keyframe {
                 state.last_keyframe_at = Some(now);
             }
-            meta
-        };
-        self.sampled.fetch_add(1, Ordering::Relaxed);
-        self.latest_id.store(sequence, Ordering::Release);
-        self.encode_ns_total.fetch_add(encode_ns, Ordering::Relaxed);
-        self.encode_count.fetch_add(1, Ordering::Relaxed);
+        }
+        self.counters.sampled.fetch_add(1, Ordering::Relaxed);
+        self.counters.latest_id.store(sequence, Ordering::Release);
+        self.counters
+            .encode_ns_total
+            .fetch_add(encode_ns, Ordering::Relaxed);
+        self.counters.encode_count.fetch_add(1, Ordering::Relaxed);
         let audio_wav = self.audio.as_ref().and_then(|tap| tap.snapshot_wav());
         let audio_source = if audio_wav.is_some() {
             self.audio
@@ -572,6 +731,7 @@ impl ObservationSampler {
             let config = self.config();
             let previous = self
                 .state
+                .0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .last_sample
@@ -590,11 +750,14 @@ impl ObservationSampler {
             } else {
                 // Missing or stale frame: wait for a sequence newer than the last seen
                 // frame so a fresh arrival wakes immediately without spurious notify_all churn.
-                self.skipped_pacing.fetch_add(1, Ordering::Relaxed);
+                self.counters.skipped_pacing.fetch_add(1, Ordering::Relaxed);
                 let after_seq = self
                     .mailbox
                     .latest_freshness()
-                    .map_or_else(|| self.latest_id.load(Ordering::Acquire), |(seq, _)| seq);
+                    .map_or_else(
+                        || self.counters.latest_id.load(Ordering::Acquire),
+                        |(seq, _)| seq,
+                    );
                 let mailbox = Arc::clone(&self.mailbox);
                 let wake = tokio::task::spawn_blocking(move || {
                     let _ = mailbox.wait_after(after_seq, Duration::from_millis(5));
@@ -609,15 +772,16 @@ impl ObservationSampler {
     }
 
     pub fn snapshot(&self) -> SamplerSnapshot {
-        let count = self.encode_count.load(Ordering::Relaxed);
+        let count = self.counters.encode_count.load(Ordering::Relaxed);
         SamplerSnapshot {
-            sampled: self.sampled.load(Ordering::Relaxed),
-            stale_drops: self.stale_drops.load(Ordering::Relaxed),
-            encode_errors: self.encode_errors.load(Ordering::Relaxed),
-            skipped_pacing: self.skipped_pacing.load(Ordering::Relaxed),
-            empty: self.empty.load(Ordering::Relaxed),
-            last_observation_id: self.latest_id.load(Ordering::Acquire),
+            sampled: self.counters.sampled.load(Ordering::Relaxed),
+            stale_drops: self.counters.stale_drops.load(Ordering::Relaxed),
+            encode_errors: self.counters.encode_errors.load(Ordering::Relaxed),
+            skipped_pacing: self.counters.skipped_pacing.load(Ordering::Relaxed),
+            empty: self.counters.empty.load(Ordering::Relaxed),
+            last_observation_id: self.counters.latest_id.load(Ordering::Acquire),
             mean_encode_ns: self
+                .counters
                 .encode_ns_total
                 .load(Ordering::Relaxed)
                 .checked_div(count)
@@ -629,6 +793,110 @@ impl ObservationSampler {
 #[inline]
 fn rgb_to_luma(r: u8, g: u8, b: u8) -> u8 {
     ((u16::from(r) * 77 + u16::from(g) * 150 + u16::from(b) * 29) >> 8) as u8
+}
+
+/// Convert packed BGRA8 pixels (`bgra.len() == out_luma.len() * 4`) to luma
+/// using bit-exact `((77*r + 150*g + 29*b) >> 8) as u8`. Dispatches to AVX2
+/// at runtime when supported and `out_luma.len() >= 8`.
+#[cfg(test)]
+#[inline]
+fn bgra_to_luma_slice(bgra: &[u8], out_luma: &mut [u8]) {
+    debug_assert_eq!(bgra.len(), out_luma.len() * 4);
+    #[cfg(target_arch = "x86_64")]
+    if out_luma.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support checked above; slice length relation verified.
+        unsafe { bgra_to_luma_avx2(bgra, out_luma) };
+        return;
+    }
+    bgra_to_luma_scalar(bgra, out_luma);
+}
+
+#[cfg(test)]
+#[inline]
+fn bgra_to_luma_scalar(bgra: &[u8], out_luma: &mut [u8]) {
+    for (dst, px) in out_luma.iter_mut().zip(bgra.as_chunks::<4>().0) {
+        *dst = rgb_to_luma(px[2], px[1], px[0]);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn bgra_to_luma_avx2(bgra: &[u8], out_luma: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_packus_epi16, _mm_storel_epi64, _mm256_add_epi32, _mm256_and_si256,
+        _mm256_castsi256_si128, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_packus_epi16,
+        _mm256_packus_epi32, _mm256_permute4x64_epi64, _mm256_permutevar8x32_epi32,
+        _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi32, _mm256_srli_epi16,
+        _mm256_srli_epi32, _mm256_storeu_si256,
+    };
+
+    let n = out_luma.len();
+    let mask_ff = _mm256_set1_epi16(0x00FF);
+    // Even u16 lanes hold [B, R]; odd u16 lanes hold [G, A].
+    let w_br = _mm256_set1_epi32((77 << 16) | 29);
+    let w_ga = _mm256_set1_epi32(150);
+    let perm_idx = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+    let mut i = 0usize;
+    let src_ptr = bgra.as_ptr();
+    let dst_ptr = out_luma.as_mut_ptr();
+
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n` guarantees 128 readable BGRA bytes and 32
+        // writable luma bytes.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src_ptr.add(i * 4).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src_ptr.add((i + 8) * 4).cast::<__m256i>());
+            let v2 = _mm256_loadu_si256(src_ptr.add((i + 16) * 4).cast::<__m256i>());
+            let v3 = _mm256_loadu_si256(src_ptr.add((i + 24) * 4).cast::<__m256i>());
+
+            let y0 = _mm256_srli_epi32::<8>(_mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_and_si256(v0, mask_ff), w_br),
+                _mm256_madd_epi16(_mm256_srli_epi16::<8>(v0), w_ga),
+            ));
+            let y1 = _mm256_srli_epi32::<8>(_mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_and_si256(v1, mask_ff), w_br),
+                _mm256_madd_epi16(_mm256_srli_epi16::<8>(v1), w_ga),
+            ));
+            let y2 = _mm256_srli_epi32::<8>(_mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_and_si256(v2, mask_ff), w_br),
+                _mm256_madd_epi16(_mm256_srli_epi16::<8>(v2), w_ga),
+            ));
+            let y3 = _mm256_srli_epi32::<8>(_mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_and_si256(v3, mask_ff), w_br),
+                _mm256_madd_epi16(_mm256_srli_epi16::<8>(v3), w_ga),
+            ));
+
+            let p01 = _mm256_packus_epi32(y0, y1);
+            let p23 = _mm256_packus_epi32(y2, y3);
+            let packed = _mm256_packus_epi16(p01, p23);
+            let ordered = _mm256_permutevar8x32_epi32(packed, perm_idx);
+            _mm256_storeu_si256(dst_ptr.add(i).cast::<__m256i>(), ordered);
+        }
+        i += 32;
+    }
+
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n` guarantees 32 readable BGRA bytes and 8 writable
+        // luma bytes.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src_ptr.add(i * 4).cast::<__m256i>());
+            let y0 = _mm256_srli_epi32::<8>(_mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_and_si256(v0, mask_ff), w_br),
+                _mm256_madd_epi16(_mm256_srli_epi16::<8>(v0), w_ga),
+            ));
+            let p0 = _mm256_packus_epi32(y0, y0);
+            let p0 = _mm256_permute4x64_epi64::<0xD8>(p0);
+            let lo128 = _mm256_castsi256_si128(p0);
+            let bytes = _mm_packus_epi16(lo128, lo128);
+            _mm_storel_epi64(dst_ptr.add(i).cast::<__m128i>(), bytes);
+        }
+        i += 8;
+    }
+
+    if i < n {
+        bgra_to_luma_scalar(&bgra[i * 4..], &mut out_luma[i..]);
+    }
 }
 
 /// Compute deterministic `16x10` tile diff metadata between two luma planes.
@@ -673,45 +941,45 @@ pub fn compute_tile_diff(
 
     let w = dims.0 as usize;
     let h = dims.1 as usize;
-    let mut mask = [0u64; 3];
-    let mut changed_tiles = 0u16;
-    let mut min_col = cols;
-    let mut max_col = 0usize;
-    let mut min_row = rows;
-    let mut max_row = 0usize;
-
-    for ty in 0..rows {
-        let y0 = ty * h / rows;
-        let y1 = ((ty + 1) * h / rows).max(y0 + 1).min(h);
-        for tx in 0..cols {
-            let x0 = tx * w / cols;
-            let x1 = ((tx + 1) * w / cols).max(x0 + 1).min(w);
-            let mut changed_px = 0u16;
-            'tile: for y in y0..y1 {
-                let row_off = y * w;
-                let c_row = &curr_luma[row_off + x0..row_off + x1];
-                let p_row = &prev_luma[row_off + x0..row_off + x1];
-                // Slice comparison without an inner-loop branch lets LLVM auto-vectorize.
-                let mut row_changed = 0u16;
-                for (&c, &p) in c_row.iter().zip(p_row) {
-                    row_changed += u16::from(c.abs_diff(p) >= delta_thresh);
+    let (mask, changed_tiles, min_col, max_col, min_row, max_row) = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if w >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 support was checked immediately above and
+                // `curr_luma.len() == prev_luma.len() == w * h` with `w >= 32`.
+                unsafe {
+                    compute_tile_diff_rows_avx2(
+                        curr_luma,
+                        prev_luma,
+                        w,
+                        h,
+                        delta_thresh,
+                        min_changed_pixels,
+                    )
                 }
-                changed_px = changed_px.saturating_add(row_changed);
-                if changed_px >= min_changed_pixels {
-                    break 'tile;
-                }
-            }
-            if changed_px >= min_changed_pixels {
-                let bit = ty * cols + tx;
-                mask[bit / 64] |= 1u64 << (bit % 64);
-                changed_tiles += 1;
-                min_col = min_col.min(tx);
-                max_col = max_col.max(tx);
-                min_row = min_row.min(ty);
-                max_row = max_row.max(ty);
+            } else {
+                compute_tile_diff_rows_scalar(
+                    curr_luma,
+                    prev_luma,
+                    w,
+                    h,
+                    delta_thresh,
+                    min_changed_pixels,
+                )
             }
         }
-    }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            compute_tile_diff_rows_scalar(
+                curr_luma,
+                prev_luma,
+                w,
+                h,
+                delta_thresh,
+                min_changed_pixels,
+            )
+        }
+    };
 
     let changed_bbox = if changed_tiles > 0 {
         let x0 = ((min_col * 1000) / cols) as u16;
@@ -736,6 +1004,246 @@ pub fn compute_tile_diff(
     }
 }
 
+fn compute_tile_diff_rows_scalar(
+    curr_luma: &[u8],
+    prev_luma: &[u8],
+    w: usize,
+    h: usize,
+    delta_thresh: u8,
+    min_changed_pixels: u16,
+) -> ([u64; 3], u16, usize, usize, usize, usize) {
+    let cols = usize::from(DIFF_GRID_COLS);
+    let rows = usize::from(DIFF_GRID_ROWS);
+    let mut mask = [0u64; 3];
+    let mut changed_tiles = 0u16;
+    let mut min_col = cols;
+    let mut max_col = 0usize;
+    let mut min_row = rows;
+    let mut max_row = 0usize;
+
+    for ty in 0..rows {
+        let y0 = ty * h / rows;
+        let y1 = ((ty + 1) * h / rows).max(y0 + 1).min(h);
+        for tx in 0..cols {
+            let x0 = tx * w / cols;
+            let x1 = ((tx + 1) * w / cols).max(x0 + 1).min(w);
+            let mut changed_px = 0u16;
+            'tile: for y in y0..y1 {
+                let row_off = y * w;
+                let c_row = &curr_luma[row_off + x0..row_off + x1];
+                let p_row = &prev_luma[row_off + x0..row_off + x1];
+                let mut row_changed = 0u16;
+                for (&c, &p) in c_row.iter().zip(p_row) {
+                    row_changed += u16::from(c.abs_diff(p) >= delta_thresh);
+                }
+                changed_px = changed_px.saturating_add(row_changed);
+                if changed_px >= min_changed_pixels {
+                    break 'tile;
+                }
+            }
+            if changed_px >= min_changed_pixels {
+                let bit = ty * cols + tx;
+                mask[bit / 64] |= 1u64 << (bit % 64);
+                changed_tiles += 1;
+                min_col = min_col.min(tx);
+                max_col = max_col.max(tx);
+                min_row = min_row.min(ty);
+                max_row = max_row.max(ty);
+            }
+        }
+    }
+    (mask, changed_tiles, min_col, max_col, min_row, max_row)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn compute_tile_diff_rows_avx2(
+    curr_luma: &[u8],
+    prev_luma: &[u8],
+    w: usize,
+    h: usize,
+    delta_thresh: u8,
+    min_changed_pixels: u16,
+) -> ([u64; 3], u16, usize, usize, usize, usize) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8, _mm_movemask_epi8,
+        _mm_or_si128, _mm_set1_epi8, _mm_subs_epu8, _mm256_cmpeq_epi8, _mm256_loadu_si256,
+        _mm256_max_epu8, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
+        _mm256_subs_epu8,
+    };
+
+    const COLS: usize = DIFF_GRID_COLS as usize;
+    const ROWS: usize = DIFF_GRID_ROWS as usize;
+
+    let mut mask = [0u64; 3];
+    let mut changed_tiles = 0u16;
+    let mut min_col = COLS;
+    let mut max_col = 0usize;
+    let mut min_row = ROWS;
+    let mut max_row = 0usize;
+
+    if min_changed_pixels == 0 {
+        mask[0] = u64::MAX;
+        mask[1] = u64::MAX;
+        mask[2] = (1u64 << (COLS * ROWS - 128)) - 1;
+        return (mask, (COLS * ROWS) as u16, 0, COLS - 1, 0, ROWS - 1);
+    }
+
+    // For `w >= 32`, `cols = 16`, every tile has width >= 2 and tiles strictly
+    // partition `0..w` with `tile_x1[tx] == tile_x0[tx + 1]`.
+    let mut tile_x0 = [0usize; COLS];
+    let mut tile_x1 = [0usize; COLS];
+    for tx in 0..COLS {
+        tile_x0[tx] = tx * w / COLS;
+        tile_x1[tx] = (tx + 1) * w / COLS;
+    }
+
+    let thresh256 = _mm256_set1_epi8(delta_thresh as i8);
+    let thresh128 = _mm_set1_epi8(delta_thresh as i8);
+
+    for ty in 0..ROWS {
+        let y0 = ty * h / ROWS;
+        let y1 = ((ty + 1) * h / ROWS).max(y0 + 1).min(h);
+        let mut counts = [0u16; COLS];
+        let mut row_dirty = 0u16;
+
+        for y in y0..y1 {
+            if row_dirty == u16::MAX {
+                break;
+            }
+            let row_off = y * w;
+            let c_ptr = curr_luma[row_off..row_off + w].as_ptr();
+            let p_ptr = prev_luma[row_off..row_off + w].as_ptr();
+            let mut x = 0usize;
+            let mut tx = 0usize;
+
+            while x + 32 <= w {
+                while tx < COLS && tile_x1[tx] <= x {
+                    tx += 1;
+                }
+                let mut t_end = tx;
+                let mut chunk_mask = 0u16;
+                while t_end < COLS && tile_x0[t_end] < x + 32 {
+                    chunk_mask |= 1u16 << t_end;
+                    t_end += 1;
+                }
+                if (row_dirty & chunk_mask) != chunk_mask {
+                    // SAFETY: `x + 32 <= w` guarantees 32 readable bytes in both rows.
+                    let bits = unsafe {
+                        let cv = _mm256_loadu_si256(c_ptr.add(x).cast::<__m256i>());
+                        let pv = _mm256_loadu_si256(p_ptr.add(x).cast::<__m256i>());
+                        let diff = _mm256_or_si256(
+                            _mm256_subs_epu8(cv, pv),
+                            _mm256_subs_epu8(pv, cv),
+                        );
+                        let ge = _mm256_cmpeq_epi8(_mm256_max_epu8(diff, thresh256), diff);
+                        _mm256_movemask_epi8(ge) as u32
+                    };
+                    if bits != 0 {
+                        for t in tx..t_end {
+                            if (row_dirty & (1u16 << t)) != 0 {
+                                continue;
+                            }
+                            let lo = tile_x0[t].saturating_sub(x);
+                            let hi = tile_x1[t].min(x + 32) - x;
+                            let len = hi - lo;
+                            let t_mask = if len == 32 {
+                                u32::MAX
+                            } else {
+                                ((1u32 << len) - 1) << lo
+                            };
+                            let add = (bits & t_mask).count_ones() as u16;
+                            counts[t] = counts[t].saturating_add(add);
+                            if counts[t] >= min_changed_pixels {
+                                row_dirty |= 1u16 << t;
+                            }
+                        }
+                    }
+                }
+                x += 32;
+            }
+
+            if x + 16 <= w {
+                while tx < COLS && tile_x1[tx] <= x {
+                    tx += 1;
+                }
+                let mut t_end = tx;
+                let mut chunk_mask = 0u16;
+                while t_end < COLS && tile_x0[t_end] < x + 16 {
+                    chunk_mask |= 1u16 << t_end;
+                    t_end += 1;
+                }
+                if (row_dirty & chunk_mask) != chunk_mask {
+                    // SAFETY: `x + 16 <= w` guarantees 16 readable bytes in both rows.
+                    let bits = unsafe {
+                        let cv = _mm_loadu_si128(c_ptr.add(x).cast::<__m128i>());
+                        let pv = _mm_loadu_si128(p_ptr.add(x).cast::<__m128i>());
+                        let diff = _mm_or_si128(_mm_subs_epu8(cv, pv), _mm_subs_epu8(pv, cv));
+                        let ge = _mm_cmpeq_epi8(_mm_max_epu8(diff, thresh128), diff);
+                        _mm_movemask_epi8(ge) as u32
+                    };
+                    if bits != 0 {
+                        for t in tx..t_end {
+                            if (row_dirty & (1u16 << t)) != 0 {
+                                continue;
+                            }
+                            let lo = tile_x0[t].saturating_sub(x);
+                            let hi = tile_x1[t].min(x + 16) - x;
+                            let len = hi - lo;
+                            let t_mask = ((1u32 << len) - 1) << lo;
+                            let add = (bits & t_mask).count_ones() as u16;
+                            counts[t] = counts[t].saturating_add(add);
+                            if counts[t] >= min_changed_pixels {
+                                row_dirty |= 1u16 << t;
+                            }
+                        }
+                    }
+                }
+                x += 16;
+            }
+
+            if x < w {
+                while tx < COLS && tile_x1[tx] <= x {
+                    tx += 1;
+                }
+                let c_tail = &curr_luma[row_off..row_off + w];
+                let p_tail = &prev_luma[row_off..row_off + w];
+                for t in tx..COLS {
+                    if (row_dirty & (1u16 << t)) != 0 {
+                        continue;
+                    }
+                    let start = x.max(tile_x0[t]);
+                    let end = tile_x1[t];
+                    if start >= end {
+                        continue;
+                    }
+                    let mut add = 0u16;
+                    for (&c, &p) in c_tail[start..end].iter().zip(&p_tail[start..end]) {
+                        add += u16::from(c.abs_diff(p) >= delta_thresh);
+                    }
+                    counts[t] = counts[t].saturating_add(add);
+                    if counts[t] >= min_changed_pixels {
+                        row_dirty |= 1u16 << t;
+                    }
+                }
+            }
+        }
+
+        if row_dirty != 0 {
+            let word = ty >> 2;
+            let shift = (ty & 3) << 4;
+            mask[word] |= u64::from(row_dirty) << shift;
+            changed_tiles += row_dirty.count_ones() as u16;
+            min_col = min_col.min(row_dirty.trailing_zeros() as usize);
+            max_col = max_col.max(15 - row_dirty.leading_zeros() as usize);
+            min_row = min_row.min(ty);
+            max_row = max_row.max(ty);
+        }
+    }
+
+    (mask, changed_tiles, min_col, max_col, min_row, max_row)
+}
+
 /// Encode a mailbox snapshot as JPEG, optionally resized to `target`.
 /// The snapshot is borrowed; `Mapped` padding is stripped only if present.
 pub fn encode_snapshot_jpeg(
@@ -745,6 +1253,503 @@ pub fn encode_snapshot_jpeg(
 ) -> Result<(u32, u32, Vec<u8>), String> {
     let mut scratch = SamplerScratch::default();
     encode_snapshot_jpeg_with_luma(pixels, target, quality, &mut scratch)
+}
+
+#[inline]
+fn jpeg_capacity_hint(last_len: usize, pixel_count: usize) -> usize {
+    if last_len > 0 {
+        last_len.saturating_add((last_len / 16).max(1024)).max(4096)
+    } else {
+        (pixel_count / 4).clamp(4096, 65_536)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+const fn pack_i16_pair(lo: i16, hi: i16) -> i32 {
+    (((hi as u16) as u32) << 16 | ((lo as u16) as u32)) as i32
+}
+
+/// Zero-copy `jpeg_encoder::ImageBuffer` adapter over a borrowed BGRA source
+/// (dense or row-padded, unscaled or nearest-neighbor downscaled).
+///
+/// Fuses BGRA -> JPEG `(Y, Cb, Cr)` conversion with `curr_luma` plane
+/// generation inside a single AVX2 `vpmaddwd` pass directly into
+/// `jpeg-encoder`'s MCU strip buffers, eliminating the intermediate `scratch.bgra`
+/// buffer and avoiding per-row CPU feature detection.
+struct DirectBgraImageBuffer<'a> {
+    raw: &'a [u8],
+    pitch: usize,
+    row_bytes: usize,
+    src_h: usize,
+    out_w: usize,
+    out_h: usize,
+    /// Precomputed byte offsets into each source row (`0 <= off && off + 4 <= row_bytes`)
+    /// when scaling, or `None` when unscaled.
+    x_offsets: Option<&'a [i32]>,
+    luma_ptr: *mut u8,
+    luma_len: usize,
+    _luma: PhantomData<&'a mut [u8]>,
+    #[cfg(target_arch = "x86_64")]
+    has_avx2: bool,
+    last_sy: Cell<usize>,
+    last_row_start: Cell<usize>,
+    written_luma_rows: Cell<usize>,
+    last_luma_row: Cell<usize>,
+}
+
+impl<'a> DirectBgraImageBuffer<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        raw: &'a [u8],
+        pitch: usize,
+        row_bytes: usize,
+        src_h: usize,
+        out_w: usize,
+        out_h: usize,
+        x_offsets: Option<&'a [i32]>,
+        curr_luma: &'a mut [u8],
+    ) -> Self {
+        assert!(src_h > 0 && out_w > 0 && out_h > 0);
+        assert!(pitch >= row_bytes);
+        assert!(raw.len() >= pitch.saturating_mul(src_h));
+        assert!(curr_luma.len() >= out_w.saturating_mul(out_h));
+        if let Some(offsets) = x_offsets {
+            assert_eq!(offsets.len(), out_w);
+            assert!(row_bytes >= 4 && row_bytes <= i32::MAX as usize);
+            debug_assert!(
+                offsets
+                    .iter()
+                    .all(|&off| off >= 0 && (off as usize) + 4 <= row_bytes)
+            );
+        } else {
+            assert!(row_bytes >= out_w.saturating_mul(4));
+        }
+
+        let luma_len = curr_luma.len();
+        let luma_ptr = curr_luma.as_mut_ptr();
+        Self {
+            raw,
+            pitch,
+            row_bytes,
+            src_h,
+            out_w,
+            out_h,
+            x_offsets,
+            luma_ptr,
+            luma_len,
+            _luma: PhantomData,
+            #[cfg(target_arch = "x86_64")]
+            has_avx2: std::arch::is_x86_feature_detected!("avx2"),
+            last_sy: Cell::new(usize::MAX),
+            last_row_start: Cell::new(0),
+            written_luma_rows: Cell::new(0),
+            last_luma_row: Cell::new(0),
+        }
+    }
+}
+
+impl ImageBuffer for DirectBgraImageBuffer<'_> {
+    fn get_jpeg_color_type(&self) -> JpegColorType {
+        JpegColorType::Ycbcr
+    }
+
+    fn width(&self) -> u16 {
+        self.out_w as u16
+    }
+
+    fn height(&self) -> u16 {
+        self.out_h as u16
+    }
+
+    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
+        let y_usize = usize::from(y);
+        let sy = if self.x_offsets.is_some() {
+            ((y_usize * self.src_h) / self.out_h).min(self.src_h - 1)
+        } else {
+            y_usize.min(self.src_h - 1)
+        };
+        let write_luma = y_usize < self.out_h && y_usize == self.written_luma_rows.get();
+
+        // Repeated-row fast path (MCU bottom padding for `height % 16 != 0` or
+        // vertical upscaling): copy the previously converted unpadded `out_w`
+        // bytes directly inside L1D cache. Automatically bypassed on new MCU
+        // strips where `jpeg-encoder` cleared `buffers[0..3]` (`y_len == 0`).
+        let prev_start = self.last_row_start.get();
+        let y_len = buffers[0].len();
+        if sy == self.last_sy.get()
+            && y_len > 0
+            && y_len == buffers[1].len()
+            && y_len == buffers[2].len()
+            && y_len >= prev_start + self.out_w
+        {
+            let range = prev_start..prev_start + self.out_w;
+            buffers[0].extend_from_within(range.clone());
+            buffers[1].extend_from_within(range.clone());
+            buffers[2].extend_from_within(range);
+            self.last_row_start.set(y_len);
+            if write_luma {
+                let prev_row = self.last_luma_row.get();
+                debug_assert!(prev_row < y_usize && (y_usize + 1) * self.out_w <= self.luma_len);
+                // SAFETY: `prev_row < y_usize < out_h` and `luma_len >= out_w * out_h`,
+                // so source and destination rows are strictly in-bounds and non-overlapping.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.luma_ptr.add(prev_row * self.out_w),
+                        self.luma_ptr.add(y_usize * self.out_w),
+                        self.out_w,
+                    );
+                }
+                self.last_luma_row.set(y_usize);
+                self.written_luma_rows.set(y_usize + 1);
+            }
+            return;
+        }
+
+        let src_start = sy * self.pitch;
+        let src_row = &self.raw[src_start..src_start + self.row_bytes];
+
+        let cur_y = buffers[0].len();
+        let cur_cb = buffers[1].len();
+        let cur_cr = buffers[2].len();
+        buffers[0].reserve(self.out_w);
+        buffers[1].reserve(self.out_w);
+        buffers[2].reserve(self.out_w);
+
+        // SAFETY: `reserve(self.out_w)` guarantees `out_w` writable bytes beyond
+        // `len()` in each channel buffer; when `write_luma` is true,
+        // `(y_usize + 1) * out_w <= luma_len` guarantees `out_w` writable bytes
+        // in `curr_luma`.
+        unsafe {
+            let y_dst = buffers[0].as_mut_ptr().add(cur_y);
+            let cb_dst = buffers[1].as_mut_ptr().add(cur_cb);
+            let cr_dst = buffers[2].as_mut_ptr().add(cur_cr);
+            let luma_dst = if write_luma {
+                debug_assert!((y_usize + 1) * self.out_w <= self.luma_len);
+                self.luma_ptr.add(y_usize * self.out_w)
+            } else {
+                std::ptr::null_mut()
+            };
+
+            let mut handled_avx2 = false;
+            #[cfg(target_arch = "x86_64")]
+            if self.has_avx2 && self.out_w >= 8 {
+                handled_avx2 = true;
+                match (self.x_offsets, write_luma) {
+                    (Some(x_offsets), true) => fill_row_scaled_avx2::<true>(
+                        src_row, x_offsets, y_dst, cb_dst, cr_dst, luma_dst,
+                    ),
+                    (Some(x_offsets), false) => fill_row_scaled_avx2::<false>(
+                        src_row, x_offsets, y_dst, cb_dst, cr_dst, luma_dst,
+                    ),
+                    (None, true) => fill_row_unscaled_avx2::<true>(
+                        src_row, self.out_w, y_dst, cb_dst, cr_dst, luma_dst,
+                    ),
+                    (None, false) => fill_row_unscaled_avx2::<false>(
+                        src_row, self.out_w, y_dst, cb_dst, cr_dst, luma_dst,
+                    ),
+                }
+            }
+
+            if !handled_avx2 {
+                match (self.x_offsets, write_luma) {
+                    (Some(x_offsets), true) => fill_row_scaled_scalar::<true>(
+                        src_row, x_offsets, y_dst, cb_dst, cr_dst, luma_dst,
+                    ),
+                    (Some(x_offsets), false) => fill_row_scaled_scalar::<false>(
+                        src_row, x_offsets, y_dst, cb_dst, cr_dst, luma_dst,
+                    ),
+                    (None, true) => fill_row_unscaled_scalar::<true>(
+                        src_row, self.out_w, y_dst, cb_dst, cr_dst, luma_dst,
+                    ),
+                    (None, false) => fill_row_unscaled_scalar::<false>(
+                        src_row, self.out_w, y_dst, cb_dst, cr_dst, luma_dst,
+                    ),
+                }
+            }
+
+            buffers[0].set_len(cur_y + self.out_w);
+            buffers[1].set_len(cur_cb + self.out_w);
+            buffers[2].set_len(cur_cr + self.out_w);
+        }
+
+        if cur_y == cur_cb && cur_y == cur_cr {
+            self.last_sy.set(sy);
+            self.last_row_start.set(cur_y);
+        } else {
+            self.last_sy.set(usize::MAX);
+        }
+        if write_luma {
+            self.last_luma_row.set(y_usize);
+            self.written_luma_rows.set(y_usize + 1);
+        }
+    }
+}
+
+#[inline]
+unsafe fn fill_row_unscaled_scalar<const WRITE_LUMA: bool>(
+    src_row: &[u8],
+    out_w: usize,
+    y_dst: *mut u8,
+    cb_dst: *mut u8,
+    cr_dst: *mut u8,
+    luma_dst: *mut u8,
+) {
+    let src_ptr = src_row.as_ptr();
+    for x in 0..out_w {
+        // SAFETY: Caller guarantees `src_row.len() >= out_w * 4` and all output
+        // pointers (plus `luma_dst` when `WRITE_LUMA`) are valid for `out_w` bytes.
+        unsafe {
+            let px = src_ptr.add(x * 4);
+            let b = *px;
+            let g = *px.add(1);
+            let r = *px.add(2);
+            let (yy, cb, cr) = rgb_to_ycbcr(r, g, b);
+            *y_dst.add(x) = yy;
+            *cb_dst.add(x) = cb;
+            *cr_dst.add(x) = cr;
+            if WRITE_LUMA {
+                *luma_dst.add(x) = rgb_to_luma(r, g, b);
+            }
+        }
+    }
+}
+
+#[inline]
+unsafe fn fill_row_scaled_scalar<const WRITE_LUMA: bool>(
+    src_row: &[u8],
+    x_offsets: &[i32],
+    y_dst: *mut u8,
+    cb_dst: *mut u8,
+    cr_dst: *mut u8,
+    luma_dst: *mut u8,
+) {
+    let src_ptr = src_row.as_ptr();
+    for (x, &off) in x_offsets.iter().enumerate() {
+        // SAFETY: Caller guarantees `0 <= off && (off as usize) + 4 <= src_row.len()`
+        // and all output pointers (plus `luma_dst` when `WRITE_LUMA`) are valid
+        // for `x_offsets.len()` bytes.
+        unsafe {
+            let px = src_ptr.add(off as usize);
+            let b = *px;
+            let g = *px.add(1);
+            let r = *px.add(2);
+            let (yy, cb, cr) = rgb_to_ycbcr(r, g, b);
+            *y_dst.add(x) = yy;
+            *cb_dst.add(x) = cb;
+            *cr_dst.add(x) = cr;
+            if WRITE_LUMA {
+                *luma_dst.add(x) = rgb_to_luma(r, g, b);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn store_8_u32_as_u8_avx2(v: std::arch::x86_64::__m256i, dst: *mut u8) {
+    use std::arch::x86_64::{
+        __m128i, _mm_packus_epi16, _mm_storel_epi64, _mm256_castsi256_si128, _mm256_packus_epi32,
+        _mm256_permute4x64_epi64,
+    };
+    let p16 = _mm256_packus_epi32(v, v);
+    let p16 = _mm256_permute4x64_epi64::<0xD8>(p16);
+    let lo128 = _mm256_castsi256_si128(p16);
+    let bytes = _mm_packus_epi16(lo128, lo128);
+    // SAFETY: Caller guarantees `dst` is valid for 8 writable bytes.
+    unsafe {
+        _mm_storel_epi64(dst.cast::<__m128i>(), bytes);
+    }
+}
+
+/// Convert 8 packed BGRA8 pixels in `v` into exact `jpeg_encoder::rgb_to_ycbcr`
+/// `(Y, Cb, Cr)` bytes and (when `WRITE_LUMA`) exact `rgb_to_luma` bytes using
+/// `vpmaddwd` (zero `vpmulld` stalls) and store 8 contiguous bytes per plane.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn convert_8_bgra_pixels_avx2<const WRITE_LUMA: bool>(
+    v: std::arch::x86_64::__m256i,
+    y_dst: *mut u8,
+    cb_dst: *mut u8,
+    cr_dst: *mut u8,
+    luma_dst: *mut u8,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_epi32, _mm256_and_si256, _mm256_madd_epi16, _mm256_set1_epi16,
+        _mm256_set1_epi32, _mm256_slli_epi32, _mm256_srli_epi16, _mm256_srli_epi32,
+    };
+
+    let mask_00ff_16 = _mm256_set1_epi16(0x00FF);
+    let mask_ff_32 = _mm256_set1_epi32(0x0000_00FF);
+    let round_y = _mm256_set1_epi32(0x7FFF);
+    let round_c = _mm256_set1_epi32((128 << 16) + 0x7FFF);
+
+    // Split 32-bit BGRA lanes into paired signed i16 lanes:
+    // `br = [B, R]` and `ga = [G, A]` (all in 0..=255).
+    let br = _mm256_and_si256(v, mask_00ff_16);
+    let ga = _mm256_srli_epi16::<8>(v);
+    let b_i32 = _mm256_and_si256(br, mask_ff_32);
+    let r_i32 = _mm256_srli_epi32::<16>(br);
+    let g_i32 = _mm256_and_si256(ga, mask_ff_32);
+
+    // Y = (19595 * R + (32768 + 5702) * G + 7471 * B + 0x7FFF) >> 16
+    let w_y_br = _mm256_set1_epi32(pack_i16_pair(7471, 19595));
+    let w_y_g = _mm256_set1_epi32(pack_i16_pair(5702, 0));
+    let y_sum = _mm256_add_epi32(
+        _mm256_add_epi32(_mm256_madd_epi16(br, w_y_br), _mm256_madd_epi16(ga, w_y_g)),
+        _mm256_add_epi32(_mm256_slli_epi32::<15>(g_i32), round_y),
+    );
+    let y_u8 = _mm256_srli_epi32::<16>(y_sum);
+
+    // Cb = (-11059 * R - 21709 * G + 32768 * B + (128 << 16) + 0x7FFF) >> 16
+    let w_cb_br = _mm256_set1_epi32(pack_i16_pair(0, -11059));
+    let w_cb_g = _mm256_set1_epi32(pack_i16_pair(-21709, 0));
+    let cb_sum = _mm256_add_epi32(
+        _mm256_add_epi32(
+            _mm256_madd_epi16(br, w_cb_br),
+            _mm256_madd_epi16(ga, w_cb_g),
+        ),
+        _mm256_add_epi32(_mm256_slli_epi32::<15>(b_i32), round_c),
+    );
+    let cb_u8 = _mm256_srli_epi32::<16>(cb_sum);
+
+    // Cr = (32768 * R - 27439 * G - 5329 * B + (128 << 16) + 0x7FFF) >> 16
+    let w_cr_br = _mm256_set1_epi32(pack_i16_pair(-5329, 0));
+    let w_cr_g = _mm256_set1_epi32(pack_i16_pair(-27439, 0));
+    let cr_sum = _mm256_add_epi32(
+        _mm256_add_epi32(
+            _mm256_madd_epi16(br, w_cr_br),
+            _mm256_madd_epi16(ga, w_cr_g),
+        ),
+        _mm256_add_epi32(_mm256_slli_epi32::<15>(r_i32), round_c),
+    );
+    let cr_u8 = _mm256_srli_epi32::<16>(cr_sum);
+
+    // SAFETY: Caller guarantees destination pointers are valid for 8 writable bytes.
+    unsafe {
+        store_8_u32_as_u8_avx2(y_u8, y_dst);
+        store_8_u32_as_u8_avx2(cb_u8, cb_dst);
+        store_8_u32_as_u8_avx2(cr_u8, cr_dst);
+        if WRITE_LUMA {
+            let w_luma_br = _mm256_set1_epi32(pack_i16_pair(29, 77));
+            let w_luma_g = _mm256_set1_epi32(pack_i16_pair(150, 0));
+            let luma_u8 = _mm256_srli_epi32::<8>(_mm256_add_epi32(
+                _mm256_madd_epi16(br, w_luma_br),
+                _mm256_madd_epi16(ga, w_luma_g),
+            ));
+            store_8_u32_as_u8_avx2(luma_u8, luma_dst);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_row_unscaled_avx2<const WRITE_LUMA: bool>(
+    src_row: &[u8],
+    out_w: usize,
+    y_dst: *mut u8,
+    cb_dst: *mut u8,
+    cr_dst: *mut u8,
+    luma_dst: *mut u8,
+) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256};
+
+    let src_ptr = src_row.as_ptr();
+    let mut x = 0usize;
+    while x + 8 <= out_w {
+        // SAFETY: `x + 8 <= out_w` and `src_row.len() >= out_w * 4` guarantee 32
+        // readable BGRA bytes; destination pointers are valid for 8 writable bytes.
+        unsafe {
+            let v = _mm256_loadu_si256(src_ptr.add(x * 4).cast::<__m256i>());
+            convert_8_bgra_pixels_avx2::<WRITE_LUMA>(
+                v,
+                y_dst.add(x),
+                cb_dst.add(x),
+                cr_dst.add(x),
+                if WRITE_LUMA {
+                    luma_dst.add(x)
+                } else {
+                    std::ptr::null_mut()
+                },
+            );
+        }
+        x += 8;
+    }
+    if x < out_w {
+        // SAFETY: Remaining `out_w - x` pixels stay inside `src_row` and output buffers.
+        unsafe {
+            fill_row_unscaled_scalar::<WRITE_LUMA>(
+                &src_row[x * 4..],
+                out_w - x,
+                y_dst.add(x),
+                cb_dst.add(x),
+                cr_dst.add(x),
+                if WRITE_LUMA {
+                    luma_dst.add(x)
+                } else {
+                    std::ptr::null_mut()
+                },
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_row_scaled_avx2<const WRITE_LUMA: bool>(
+    src_row: &[u8],
+    x_offsets: &[i32],
+    y_dst: *mut u8,
+    cb_dst: *mut u8,
+    cr_dst: *mut u8,
+    luma_dst: *mut u8,
+) {
+    use std::arch::x86_64::{__m256i, _mm256_i32gather_epi32, _mm256_loadu_si256};
+
+    let out_w = x_offsets.len();
+    let src_ptr = src_row.as_ptr().cast::<i32>();
+    let off_ptr = x_offsets.as_ptr();
+    let mut x = 0usize;
+    while x + 8 <= out_w {
+        // SAFETY: `x + 8 <= out_w == x_offsets.len()` guarantees 8 readable `i32`
+        // byte offsets each satisfying `0 <= off && off + 4 <= src_row.len()`,
+        // so `vpgatherdd` with scale=1 stays strictly inside `src_row`.
+        unsafe {
+            let idx = _mm256_loadu_si256(off_ptr.add(x).cast::<__m256i>());
+            let v = _mm256_i32gather_epi32::<1>(src_ptr, idx);
+            convert_8_bgra_pixels_avx2::<WRITE_LUMA>(
+                v,
+                y_dst.add(x),
+                cb_dst.add(x),
+                cr_dst.add(x),
+                if WRITE_LUMA {
+                    luma_dst.add(x)
+                } else {
+                    std::ptr::null_mut()
+                },
+            );
+        }
+        x += 8;
+    }
+    if x < out_w {
+        // SAFETY: Remaining `out_w - x` offsets and destination slices are in bounds.
+        unsafe {
+            fill_row_scaled_scalar::<WRITE_LUMA>(
+                src_row,
+                &x_offsets[x..],
+                y_dst.add(x),
+                cb_dst.add(x),
+                cr_dst.add(x),
+                if WRITE_LUMA {
+                    luma_dst.add(x)
+                } else {
+                    std::ptr::null_mut()
+                },
+            );
+        }
+    }
 }
 
 fn encode_snapshot_jpeg_with_luma(
@@ -758,6 +1763,9 @@ fn encode_snapshot_jpeg_with_luma(
         return Err("empty frame".into());
     }
     let row_bytes = src_w as usize * 4;
+    if row_bytes > i32::MAX as usize {
+        return Err("frame width exceeds supported stride".into());
+    }
     let raw: &[u8] = match pixels {
         FramePixels::Bgra(frame) => frame.bgra.as_slice(),
         FramePixels::Mapped(frame) => frame.raw_bytes(),
@@ -770,75 +1778,53 @@ fn encode_snapshot_jpeg_with_luma(
         return Err("frame buffer shorter than dimensions".into());
     }
     let (out_w, out_h) = target.unwrap_or((src_w, src_h));
-    if out_w == 0 || out_h == 0 || src_w == 0 || src_h == 0 {
+    if out_w == 0 || out_h == 0 {
         return Err("empty target".into());
     }
-    if (out_w, out_h) == (src_w, src_h) {
-        let pixel_count = out_w as usize * out_h as usize;
-        scratch.curr_luma.clear();
-        scratch.curr_luma.reserve(pixel_count);
-        // Encode the destination in one direct pass: BGRA->RGBA + luma into the
-        // reused RGB scratch (or directly from the source when compact).
-        let mut output = Vec::with_capacity(pixel_count * 3 / 8 + 1024);
-        if pitch == row_bytes {
-            let slice = &raw[..pixel_count * 4];
-            for px in slice.as_chunks::<4>().0 {
-                scratch.curr_luma.push(rgb_to_luma(px[2], px[1], px[0]));
-            }
-            Encoder::new(&mut output, quality)
-                .encode(slice, out_w as u16, out_h as u16, ColorType::Bgra)
-                .map_err(|error| format!("jpeg encode failed: {error}"))?;
-        } else {
-            // Strip row padding into the reused RGB scratch without zero-fill.
-            scratch.rgb.clear();
-            scratch.rgb.reserve(pixel_count * 3);
-            for source in raw.chunks_exact(pitch).take(out_h as usize) {
-                let row = &source[..row_bytes];
-                for px in row.as_chunks::<4>().0 {
-                    scratch.rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-                    scratch.curr_luma.push(rgb_to_luma(px[2], px[1], px[0]));
-                }
-            }
-            Encoder::new(&mut output, quality)
-                .encode(&scratch.rgb, out_w as u16, out_h as u16, ColorType::Rgb)
-                .map_err(|error| format!("jpeg encode failed: {error}"))?;
-        }
-        return Ok((out_w, out_h, output));
+    if u16::try_from(out_w).is_err() || u16::try_from(out_h).is_err() {
+        return Err("target dimensions exceed JPEG limit".into());
     }
     let out_w_usize = out_w as usize;
     let out_h_usize = out_h as usize;
-    let src_w_usize = src_w as usize;
-    let src_h_usize = src_h as usize;
-    if scratch.x_offsets_dims != (src_w, out_w) {
+    let pixel_count = out_w_usize * out_h_usize;
+
+    if scratch.curr_luma.len() != pixel_count {
+        scratch.curr_luma.resize(pixel_count, 0);
+    }
+
+    let is_scaled = (out_w, out_h) != (src_w, src_h);
+    if is_scaled && scratch.x_offsets_dims != (src_w, out_w) {
+        let src_w_usize = src_w as usize;
         scratch.x_offsets.clear();
         scratch.x_offsets.reserve(out_w_usize);
         for x in 0..out_w_usize {
-            scratch
-                .x_offsets
-                .push(((x * src_w_usize) / out_w_usize).min(src_w_usize - 1));
+            let sx = ((x * src_w_usize) / out_w_usize).min(src_w_usize - 1);
+            scratch.x_offsets.push((sx * 4) as i32);
         }
         scratch.x_offsets_dims = (src_w, out_w);
     }
-    let rgb_len = out_w_usize * out_h_usize * 3;
-    let luma_len = out_w_usize * out_h_usize;
-    scratch.rgb.clear();
-    scratch.rgb.reserve(rgb_len);
-    scratch.curr_luma.clear();
-    scratch.curr_luma.reserve(luma_len);
-    for y in 0..out_h_usize {
-        let sy = ((y * src_h_usize) / out_h_usize).min(src_h_usize - 1);
-        let row = raw[sy * pitch..sy * pitch + row_bytes].as_chunks::<4>().0;
-        for &sx in &scratch.x_offsets {
-            let src = &row[sx];
-            scratch.rgb.extend_from_slice(&[src[2], src[1], src[0]]);
-            scratch.curr_luma.push(rgb_to_luma(src[2], src[1], src[0]));
-        }
-    }
-    let mut output = Vec::with_capacity(luma_len * 3 / 8 + 1024);
-    let encoder = Encoder::new(&mut output, quality);
-    encoder
-        .encode(&scratch.rgb, out_w as u16, out_h as u16, ColorType::Rgb)
+
+    let x_offsets = if is_scaled {
+        Some(scratch.x_offsets.as_slice())
+    } else {
+        None
+    };
+    let image = DirectBgraImageBuffer::new(
+        raw,
+        pitch,
+        row_bytes,
+        src_h as usize,
+        out_w_usize,
+        out_h_usize,
+        x_offsets,
+        scratch.curr_luma.as_mut_slice(),
+    );
+
+    let mut output = Vec::with_capacity(jpeg_capacity_hint(scratch.last_jpeg_len, pixel_count));
+    Encoder::new(&mut output, quality)
+        .encode_image(image)
         .map_err(|error| format!("jpeg encode failed: {error}"))?;
+    scratch.last_jpeg_len = output.len();
     Ok((out_w, out_h, output))
 }
 
@@ -846,6 +1832,7 @@ fn encode_snapshot_jpeg_with_luma(
 mod tests {
     use super::*;
     use crate::backend::Frame;
+    use jpeg_encoder::ColorType;
 
     fn frame(width: u32, height: u32, color: [u8; 4]) -> Frame {
         Frame {
@@ -1319,5 +2306,370 @@ mod tests {
         let cfg = SamplerConfig::ring1_hd();
         assert_eq!(cfg.target, Some((1024, 576)));
         assert_eq!(SamplerConfig::default().target, Some((320, 200)));
+    }
+
+    #[test]
+    fn bgra_to_luma_avx2_matches_scalar_bit_for_bit_across_sizes() {
+        for pixels in [0usize, 1, 7, 8, 15, 16, 31, 32, 33, 73, 101, 320, 641, 1366, 1919] {
+            let mut bgra = vec![0u8; pixels * 4];
+            for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[0] = ((i * 73 + 11) % 256) as u8;
+                px[1] = ((i * 151 + 29) % 256) as u8;
+                px[2] = ((i * 211 + 53) % 256) as u8;
+                px[3] = ((i * 17) % 256) as u8;
+            }
+            let mut expected = vec![0u8; pixels];
+            bgra_to_luma_scalar(&bgra, &mut expected);
+            let mut actual = vec![0u8; pixels];
+            bgra_to_luma_slice(&bgra, &mut actual);
+            assert_eq!(actual, expected, "luma mismatch at {pixels} pixels");
+        }
+        // Extreme corners (0, 255) across all channels including alpha=0/255.
+        let mut corners = Vec::new();
+        for &b in &[0u8, 1, 127, 128, 254, 255] {
+            for &g in &[0u8, 1, 127, 128, 254, 255] {
+                for &r in &[0u8, 1, 127, 128, 254, 255] {
+                    corners.extend_from_slice(&[b, g, r, 0xAB]);
+                }
+            }
+        }
+        let n = corners.len() / 4;
+        let mut expected = vec![0u8; n];
+        let mut actual = vec![0u8; n];
+        bgra_to_luma_scalar(&corners, &mut expected);
+        bgra_to_luma_slice(&corners, &mut actual);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn compute_tile_diff_avx2_matches_scalar_across_sizes_and_threshold_edges() {
+        let sizes = [
+            (16u32, 16u32),
+            (31, 20),
+            (32, 20),
+            (101, 73),
+            (320, 200),
+            (641, 541),
+            (1024, 576),
+            (1366, 768),
+            (1919, 1079),
+        ];
+        for (w, h) in sizes {
+            let n = w as usize * h as usize;
+            let prev: Vec<u8> = (0..n).map(|i| ((i * 37) % 256) as u8).collect();
+            let mut curr = prev.clone();
+            // Inject threshold-edge diffs at exact `thresh - 1`, `thresh`, `thresh + 1`, `255`.
+            for (k, thresh) in [0u8, 1, 16, 128, 255].into_iter().enumerate() {
+                curr.copy_from_slice(&prev);
+                let base_y = (h as usize / 3).min(h as usize - 1);
+                let base_x = (w as usize / 4).min(w as usize - 1);
+                for dy in 0..4usize {
+                    let y = (base_y + dy).min(h as usize - 1);
+                    for dx in 0..8usize {
+                        let x = (base_x + dx).min(w as usize - 1);
+                        let idx = y * w as usize + x;
+                        let p = prev[idx];
+                        let delta = match (dx + k) % 4 {
+                            0 => thresh.saturating_sub(1),
+                            1 => thresh,
+                            2 => thresh.saturating_add(1),
+                            _ => 255,
+                        };
+                        curr[idx] = if p >= delta {
+                            p - delta
+                        } else {
+                            p.saturating_add(delta)
+                        };
+                    }
+                }
+                for min_px in [0u16, 1, 4, 12] {
+                    let scalar_res = compute_tile_diff_rows_scalar(
+                        &curr,
+                        &prev,
+                        w as usize,
+                        h as usize,
+                        thresh,
+                        min_px,
+                    );
+                    let actual = compute_tile_diff(
+                        &curr,
+                        &prev,
+                        (w, h),
+                        (w, h),
+                        Some(1),
+                        false,
+                        thresh,
+                        min_px,
+                    );
+                    assert_eq!(
+                        actual.diff_mask, scalar_res.0,
+                        "mask mismatch at {w}x{h} thresh={thresh} min_px={min_px}"
+                    );
+                    assert_eq!(
+                        actual.changed_tiles, scalar_res.1,
+                        "changed_tiles mismatch at {w}x{h} thresh={thresh} min_px={min_px}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn peak_abs_i16_avx2_handles_i16_min_and_max_in_simd_and_tail() {
+        // Test i16::MIN (-32768) and i16::MAX (32767) at every lane position
+        // across SIMD body (0..32) and scalar tail (32..39).
+        for len in [1usize, 15, 16, 17, 31, 32, 39] {
+            for pos in 0..len {
+                for &val in &[i16::MIN, i16::MAX, -32767, -1, 0, 1, 300] {
+                    let mut buf = vec![0i16; len];
+                    buf[pos] = val;
+                    assert_eq!(
+                        peak_abs_i16(&buf),
+                        peak_abs_i16_scalar(&buf),
+                        "peak mismatch len={len} pos={pos} val={val}"
+                    );
+                    if val == i16::MIN {
+                        assert_eq!(peak_abs_i16(&buf), i16::MAX);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn format_diff_mask_hex_matches_std_format() {
+        let mask = [
+            0x0123_4567_89ab_cdef,
+            0xfedc_ba98_7654_3210,
+            0x0000_0000_ffff_ffff,
+        ];
+        assert_eq!(
+            format_diff_mask_hex(mask),
+            format!("{:016x}{:016x}{:016x}", mask[0], mask[1], mask[2])
+        );
+    }
+
+    #[test]
+    fn padded_mapped_frames_encode_identically_to_dense_across_odd_widths() {
+        for (width, height, target) in [
+            (101u32, 73u32, None),
+            (641, 541, Some((320, 200))),
+            (641, 541, None),
+            (1366, 768, Some((320, 200))),
+        ] {
+            let row_bytes = width as usize * 4;
+            let pitch = row_bytes.div_ceil(256) * 256;
+            assert!(pitch > row_bytes);
+            let mut dense = vec![0u8; row_bytes * height as usize];
+            for (i, px) in dense.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[0] = ((i * 19 + 3) % 256) as u8;
+                px[1] = ((i * 37 + 17) % 256) as u8;
+                px[2] = ((i * 53 + 29) % 256) as u8;
+                px[3] = 0xFF;
+            }
+            let mut padded = vec![0xEEu8; pitch * height as usize];
+            for (dst, src) in padded
+                .chunks_exact_mut(pitch)
+                .zip(dense.chunks_exact(row_bytes))
+            {
+                dst[..row_bytes].copy_from_slice(src);
+            }
+            let lease = Arc::new(crate::media::MappedLease::new());
+            lease.set_mapping(padded.as_mut_ptr(), padded.len());
+            let mapped = crate::media::MappedFrame::new(
+                Arc::clone(&lease),
+                width,
+                height,
+                pitch,
+                padded.len(),
+            );
+            let mut s_dense = SamplerScratch::default();
+            let mut s_padded = SamplerScratch::default();
+            let dense_px = FramePixels::Bgra(Arc::new(Frame {
+                width,
+                height,
+                bgra: dense,
+            }));
+            let padded_px = FramePixels::Mapped(mapped);
+            let (dw, dh, d_jpg) =
+                encode_snapshot_jpeg_with_luma(&dense_px, target, 80, &mut s_dense).unwrap();
+            let (pw, ph, p_jpg) =
+                encode_snapshot_jpeg_with_luma(&padded_px, target, 80, &mut s_padded).unwrap();
+            lease.clear_mapping();
+            drop(padded);
+            assert_eq!((dw, dh), (pw, ph));
+            assert_eq!(s_dense.curr_luma, s_padded.curr_luma);
+            assert_eq!(d_jpg, p_jpg, "JPEG mismatch for padded {width}x{height} -> {target:?}");
+        }
+    }
+
+    #[test]
+    fn direct_bgra_image_buffer_matches_reference_jpeg_and_luma_bit_for_bit() {
+        fn reference_scaled_bgra(
+            dense: &[u8],
+            src_w: usize,
+            src_h: usize,
+            out_w: usize,
+            out_h: usize,
+        ) -> Vec<u8> {
+            let mut out = vec![0u8; out_w * out_h * 4];
+            for y in 0..out_h {
+                let sy = ((y * src_h) / out_h).min(src_h - 1);
+                for x in 0..out_w {
+                    let sx = ((x * src_w) / out_w).min(src_w - 1);
+                    let s = (sy * src_w + sx) * 4;
+                    let d = (y * out_w + x) * 4;
+                    out[d..d + 4].copy_from_slice(&dense[s..s + 4]);
+                }
+            }
+            out
+        }
+
+        // Cover every required Round 2 dimension (including odd, unaligned, MCU-padded,
+        // small, and upscaled/downscaled cases) plus dense & 256B-padded rows.
+        let cases: &[(u32, u32, &[Option<(u32, u32)>])] = &[
+            (1, 1, &[None, Some((7, 5))]),
+            (7, 9, &[None, Some((16, 16))]),
+            (16, 16, &[None, Some((32, 24))]),
+            (101, 73, &[None, Some((320, 200))]),
+            (320, 200, &[None]),
+            (641, 541, &[None, Some((320, 200))]),
+            (1024, 576, &[None, Some((320, 200))]),
+            (1366, 768, &[None, Some((320, 200)), Some((1024, 576))]),
+            (1919, 1079, &[None, Some((320, 200)), Some((1024, 576))]),
+        ];
+
+        for &(src_w, src_h, targets) in cases {
+            let row_bytes = src_w as usize * 4;
+            let pitch = row_bytes.div_ceil(256) * 256;
+            let mut dense = vec![0u8; row_bytes * src_h as usize];
+            for (i, px) in dense.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                // Include full 0..=255 range and edge channel values (0, 255).
+                px[0] = match i % 13 {
+                    0 => 0,
+                    1 => 255,
+                    _ => ((i * 73 + 11) % 256) as u8,
+                };
+                px[1] = match i % 17 {
+                    0 => 0,
+                    1 => 255,
+                    _ => ((i * 151 + 29) % 256) as u8,
+                };
+                px[2] = match i % 19 {
+                    0 => 0,
+                    1 => 255,
+                    _ => ((i * 211 + 53) % 256) as u8,
+                };
+                px[3] = ((i * 31) % 256) as u8;
+            }
+            let mut padded = vec![0xCDu8; pitch * src_h as usize];
+            for (dst, src) in padded
+                .chunks_exact_mut(pitch)
+                .zip(dense.chunks_exact(row_bytes))
+            {
+                dst[..row_bytes].copy_from_slice(src);
+            }
+
+            let dense_px = FramePixels::Bgra(Arc::new(Frame {
+                width: src_w,
+                height: src_h,
+                bgra: dense.clone(),
+            }));
+            let lease = Arc::new(crate::media::MappedLease::new());
+            lease.set_mapping(padded.as_mut_ptr(), padded.len());
+            let padded_px = FramePixels::Mapped(crate::media::MappedFrame::new(
+                Arc::clone(&lease),
+                src_w,
+                src_h,
+                pitch,
+                padded.len(),
+            ));
+
+            let mut scratch_dense = SamplerScratch::default();
+            let mut scratch_padded = SamplerScratch::default();
+
+            for &target in targets {
+                let (out_w, out_h) = target.unwrap_or((src_w, src_h));
+                let ref_bgra = if (out_w, out_h) == (src_w, src_h) {
+                    dense.clone()
+                } else {
+                    reference_scaled_bgra(
+                        &dense,
+                        src_w as usize,
+                        src_h as usize,
+                        out_w as usize,
+                        out_h as usize,
+                    )
+                };
+                let mut ref_luma = vec![0u8; out_w as usize * out_h as usize];
+                bgra_to_luma_scalar(&ref_bgra, &mut ref_luma);
+                let mut ref_jpeg = Vec::new();
+                Encoder::new(&mut ref_jpeg, 80)
+                    .encode(&ref_bgra, out_w as u16, out_h as u16, ColorType::Bgra)
+                    .unwrap();
+
+                let (dw, dh, dense_jpeg) =
+                    encode_snapshot_jpeg_with_luma(&dense_px, target, 80, &mut scratch_dense)
+                        .unwrap();
+                assert_eq!((dw, dh), (out_w, out_h));
+                assert_eq!(
+                    scratch_dense.curr_luma, ref_luma,
+                    "dense luma mismatch for {src_w}x{src_h} -> {out_w}x{out_h}"
+                );
+                assert_eq!(
+                    dense_jpeg, ref_jpeg,
+                    "dense JPEG mismatch for {src_w}x{src_h} -> {out_w}x{out_h}"
+                );
+
+                let (pw, ph, padded_jpeg) =
+                    encode_snapshot_jpeg_with_luma(&padded_px, target, 80, &mut scratch_padded)
+                        .unwrap();
+                assert_eq!((pw, ph), (out_w, out_h));
+                assert_eq!(
+                    scratch_padded.curr_luma, ref_luma,
+                    "padded luma mismatch for {src_w}x{src_h} -> {out_w}x{out_h}"
+                );
+                assert_eq!(
+                    padded_jpeg, ref_jpeg,
+                    "padded JPEG mismatch for {src_w}x{src_h} -> {out_w}x{out_h}"
+                );
+            }
+
+            lease.clear_mapping();
+            drop(padded);
+        }
+    }
+
+    #[test]
+    fn direct_bgra_avx2_ycbcr_matches_scalar_exhaustively_for_all_extremes() {
+        let mut bgra = Vec::new();
+        for &b in &[0u8, 1, 2, 127, 128, 253, 254, 255] {
+            for &g in &[0u8, 1, 2, 127, 128, 253, 254, 255] {
+                for &r in &[0u8, 1, 2, 127, 128, 253, 254, 255] {
+                    bgra.extend_from_slice(&[b, g, r, 0x5A]);
+                }
+            }
+        }
+        // 8 * 8 * 8 = 512 pixels = 64x8 image (exact AVX2 multiple + clean MCU).
+        let w = 64u32;
+        let h = 8u32;
+        assert_eq!(bgra.len(), (w * h * 4) as usize);
+
+        let mut ref_luma = vec![0u8; (w * h) as usize];
+        bgra_to_luma_scalar(&bgra, &mut ref_luma);
+        let mut ref_jpeg = Vec::new();
+        Encoder::new(&mut ref_jpeg, 95)
+            .encode(&bgra, w as u16, h as u16, jpeg_encoder::ColorType::Bgra)
+            .unwrap();
+
+        let px = FramePixels::Bgra(Arc::new(Frame {
+            width: w,
+            height: h,
+            bgra,
+        }));
+        let mut scratch = SamplerScratch::default();
+        let (_, _, actual_jpeg) = encode_snapshot_jpeg_with_luma(&px, None, 95, &mut scratch).unwrap();
+        assert_eq!(scratch.curr_luma, ref_luma);
+        assert_eq!(actual_jpeg, ref_jpeg);
     }
 }
