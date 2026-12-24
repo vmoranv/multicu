@@ -45,8 +45,10 @@ struct TargetPropertyCache {
 impl TargetPropertyCache {
     fn get_and_touch(&mut self, hwnd: isize) -> Option<CachedTargetProperty> {
         let index = self.entries.iter().position(|entry| entry.hwnd == hwnd)?;
-        let entry = self.entries.remove(index);
-        self.entries.push(entry);
+        let entry = self.entries[index];
+        if index + 1 != self.entries.len() {
+            self.entries[index..].rotate_left(1);
+        }
         Some(entry)
     }
 
@@ -83,26 +85,29 @@ impl Drop for TargetPropertyCache {
     }
 }
 
-pub(super) struct WindowIdentity {
-    pub(super) hwnd: isize,
+struct WindowIdentityInner {
+    hwnd: isize,
     process_id: u32,
     thread_id: u32,
     property: Arc<[u16]>,
     marker: usize,
+    operation_lock: Mutex<()>,
+    target_cache: Mutex<TargetPropertyCache>,
+}
+
+pub(super) struct WindowIdentity {
+    pub(super) hwnd: isize,
+    property: Arc<[u16]>,
+    #[cfg(test)]
+    marker: usize,
     registration_error: Option<BackendError>,
-    operation_lock: Arc<Mutex<()>>,
-    target_cache: Arc<Mutex<TargetPropertyCache>>,
+    inner: Arc<WindowIdentityInner>,
 }
 
 #[derive(Clone)]
 pub(super) struct WindowIdentityGuard {
     pub(super) hwnd: isize,
-    process_id: u32,
-    thread_id: u32,
-    property: Arc<[u16]>,
-    marker: usize,
-    operation_lock: Arc<Mutex<()>>,
-    target_cache: Arc<Mutex<TargetPropertyCache>>,
+    inner: Arc<WindowIdentityInner>,
 }
 
 impl std::fmt::Debug for WindowIdentityGuard {
@@ -110,9 +115,9 @@ impl std::fmt::Debug for WindowIdentityGuard {
         formatter
             .debug_struct("WindowIdentityGuard")
             .field("hwnd", &self.hwnd)
-            .field("process_id", &self.process_id)
-            .field("thread_id", &self.thread_id)
-            .field("marker", &self.marker)
+            .field("process_id", &self.inner.process_id)
+            .field("thread_id", &self.inner.thread_id)
+            .field("marker", &self.inner.marker)
             .finish_non_exhaustive()
     }
 }
@@ -236,15 +241,22 @@ impl WindowIdentity {
                     "could not establish window instance identity; refresh windows or check target integrity level",
                 ))
         };
-        Self {
+        let inner = Arc::new(WindowIdentityInner {
             hwnd,
             process_id,
             thread_id,
+            property: Arc::clone(&property),
+            marker,
+            operation_lock: Mutex::new(()),
+            target_cache: Mutex::new(TargetPropertyCache::default()),
+        });
+        Self {
+            hwnd,
             property,
+            #[cfg(test)]
             marker,
             registration_error,
-            operation_lock: Arc::new(Mutex::new(())),
-            target_cache: Arc::new(Mutex::new(TargetPropertyCache::default())),
+            inner,
         }
     }
 
@@ -258,12 +270,7 @@ impl WindowIdentity {
     pub(super) fn snapshot_guard(&self) -> WindowIdentityGuard {
         WindowIdentityGuard {
             hwnd: self.hwnd,
-            process_id: self.process_id,
-            thread_id: self.thread_id,
-            property: self.property.clone(),
-            marker: self.marker,
-            operation_lock: self.operation_lock.clone(),
-            target_cache: self.target_cache.clone(),
+            inner: Arc::clone(&self.inner),
         }
     }
 
@@ -271,72 +278,65 @@ impl WindowIdentity {
         if let Some(error) = &self.registration_error {
             return Err(error.clone());
         }
-        let native = HWND(self.hwnd as *mut _);
-        let mut process_id = 0;
-        let thread_id = unsafe { GetWindowThreadProcessId(native, Some(&mut process_id)) };
-        let marker = unsafe { GetPropW(native, PCWSTR(self.property.as_ptr())) };
-        if !unsafe { IsWindow(Some(native)) }.as_bool()
-            || thread_id == 0
-            || process_id != self.process_id
-            || thread_id != self.thread_id
-            || marker.0 as usize != self.marker
-        {
-            return Err(stale_window());
-        }
-        Ok(())
+        validate_inner(&self.inner)
     }
+}
+
+fn validate_inner(inner: &WindowIdentityInner) -> Result<(), BackendError> {
+    let native = HWND(inner.hwnd as *mut _);
+    let mut process_id = 0;
+    let thread_id = unsafe { GetWindowThreadProcessId(native, Some(&mut process_id)) };
+    if thread_id == 0 || process_id != inner.process_id || thread_id != inner.thread_id {
+        return Err(stale_window());
+    }
+    let marker = unsafe { GetPropW(native, PCWSTR(inner.property.as_ptr())) };
+    if marker.0 as usize != inner.marker || !unsafe { IsWindow(Some(native)) }.as_bool() {
+        return Err(stale_window());
+    }
+    Ok(())
 }
 
 impl WindowIdentityGuard {
     pub(super) fn process_id(&self) -> u32 {
-        self.process_id
+        self.inner.process_id
     }
 
     pub(super) fn validate(&self) -> Result<(), BackendError> {
-        let native = HWND(self.hwnd as *mut _);
-        let mut process_id = 0;
-        let thread_id = unsafe { GetWindowThreadProcessId(native, Some(&mut process_id)) };
-        let marker = unsafe { GetPropW(native, PCWSTR(self.property.as_ptr())) };
-        if !unsafe { IsWindow(Some(native)) }.as_bool()
-            || thread_id == 0
-            || process_id != self.process_id
-            || thread_id != self.thread_id
-            || marker.0 as usize != self.marker
-        {
-            return Err(stale_window());
-        }
-        Ok(())
+        validate_inner(&self.inner)
     }
 
-    pub(super) fn operation_lock(&self) -> Arc<Mutex<()>> {
-        self.operation_lock.clone()
+    pub(super) fn operation_lock(&self) -> &Mutex<()> {
+        &self.inner.operation_lock
     }
 
     pub(super) fn same_instance(&self, other: &Self) -> bool {
-        self.hwnd == other.hwnd
-            && self.process_id == other.process_id
-            && self.thread_id == other.thread_id
-            && self.marker == other.marker
-            && Arc::ptr_eq(&self.operation_lock, &other.operation_lock)
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     pub(super) fn target(&self, hwnd: HWND) -> Result<WindowTargetIdentity, String> {
         self.validate().map_err(|error| error.to_string())?;
-        if !unsafe { IsWindow(Some(hwnd)) }.as_bool()
-            || unsafe { GetAncestor(hwnd, GA_ROOT) } != HWND(self.hwnd as *mut _)
-        {
-            return Err("message target is no longer within the registered window".into());
-        }
         let mut process_id = 0;
-        let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
-        if thread_id == 0 || process_id != self.process_id {
-            return Err("message target process or owner thread changed".into());
-        }
+        let thread_id = if hwnd.0 as isize == self.hwnd {
+            process_id = self.inner.process_id;
+            self.inner.thread_id
+        } else {
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                || unsafe { GetAncestor(hwnd, GA_ROOT) } != HWND(self.hwnd as *mut _)
+            {
+                return Err("message target is no longer within the registered window".into());
+            }
+            let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
+            if tid == 0 || process_id != self.inner.process_id {
+                return Err("message target process or owner thread changed".into());
+            }
+            tid
+        };
         // Check the bounded per-root LRU cache before generating a new UUID and
         // installing a new property. Ownership (IsWindow, GA_ROOT, PID, TID)
         // and the marker value are still validated on every reuse.
         let cached = {
             let mut cache = self
+                .inner
                 .target_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -359,6 +359,7 @@ impl WindowIdentityGuard {
             }
             let stale = {
                 let mut cache = self
+                    .inner
                     .target_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -387,6 +388,7 @@ impl WindowIdentityGuard {
         }
         let evicted = {
             let mut cache = self
+                .inner
                 .target_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -419,15 +421,27 @@ impl WindowTargetIdentity {
 
     pub(super) fn validate(&self) -> Result<(), String> {
         self.root.validate().map_err(|error| error.to_string())?;
+        if self.hwnd.0 as isize == self.root.hwnd {
+            // Root validation already proved IsWindow, PID, TID, and root marker
+            // for this exact HWND; only verify the target marker property.
+            let marker = unsafe { GetPropW(self.hwnd, PCWSTR(self.property.as_ptr())) };
+            if self.process_id != self.root.inner.process_id
+                || self.thread_id != self.root.inner.thread_id
+                || marker.0 as usize != self.marker
+            {
+                return Err("message target instance or owner thread changed".into());
+            }
+            return Ok(());
+        }
         let mut process_id = 0;
         let thread_id = unsafe { GetWindowThreadProcessId(self.hwnd, Some(&mut process_id)) };
+        if thread_id == 0 || process_id != self.process_id || thread_id != self.thread_id {
+            return Err("message target instance or owner thread changed".into());
+        }
         let marker = unsafe { GetPropW(self.hwnd, PCWSTR(self.property.as_ptr())) };
-        if !unsafe { IsWindow(Some(self.hwnd)) }.as_bool()
+        if marker.0 as usize != self.marker
+            || !unsafe { IsWindow(Some(self.hwnd)) }.as_bool()
             || unsafe { GetAncestor(self.hwnd, GA_ROOT) } != HWND(self.root.hwnd as *mut _)
-            || process_id != self.process_id
-            || thread_id == 0
-            || thread_id != self.thread_id
-            || marker.0 as usize != self.marker
         {
             return Err("message target instance or owner thread changed".into());
         }
@@ -439,6 +453,7 @@ impl Drop for WindowIdentity {
     fn drop(&mut self) {
         let cached = {
             let mut cache = self
+                .inner
                 .target_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);

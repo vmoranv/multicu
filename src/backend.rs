@@ -18,7 +18,7 @@ impl WindowId {
     }
 
     pub fn parse(value: String) -> Result<Self, BackendError> {
-        if value.trim().is_empty() || value.chars().count() > 128 {
+        if value.trim_start().is_empty() || (value.len() > 128 && value.chars().count() > 128) {
             return Err(BackendError::new(
                 BackendErrorKind::InvalidArgument,
                 "window_id must contain 1 to 128 characters",

@@ -10,10 +10,13 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
-use std::mem::size_of;
+use std::mem::{MaybeUninit, size_of};
 use std::slice;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
 #[path = "win32/window_identity.rs"]
 mod window_identity;
@@ -57,6 +60,15 @@ const TITLE_CAPACITY: usize = 4096;
 const MAX_TEXT_UTF16_UNITS: usize = 4096;
 const MAX_FRAME_PIXELS: u64 = 16_777_216;
 const MAX_CACHED_DIB_PIXELS: u64 = 4096 * 2160;
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T: Default> Default for CachePadded<T> {
+    fn default() -> Self {
+        Self(T::default())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Win32ErrorKind {
@@ -274,19 +286,27 @@ struct RawWindowInfo {
     process_id: u32,
 }
 
+#[inline]
+fn cmp_title_case_insensitive(left: &str, right: &str) -> std::cmp::Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        return left
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(right.bytes().map(|b| b.to_ascii_lowercase()));
+    }
+    left.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(right.chars().flat_map(char::to_lowercase))
+}
+
 /// Enumerate visible, titled top-level windows in the current desktop session.
 fn list_windows() -> Result<Vec<RawWindowInfo>, Win32Error> {
-    let mut windows: Vec<RawWindowInfo> = Vec::new();
+    let mut windows: Vec<RawWindowInfo> = Vec::with_capacity(64);
     let parameter = LPARAM(std::ptr::from_mut(&mut windows) as isize);
     unsafe { EnumWindows(Some(collect_window), parameter) }
         .map_err(|error| Win32Error::from(format!("EnumWindows failed: {error}")))?;
     // Case-insensitive order without allocating a lowercase copy per window.
-    windows.sort_by(|left, right| {
-        left.title
-            .chars()
-            .flat_map(char::to_lowercase)
-            .cmp(right.title.chars().flat_map(char::to_lowercase))
-    });
+    windows.sort_by(|left, right| cmp_title_case_insensitive(&left.title, &right.title));
     Ok(windows)
 }
 
@@ -294,7 +314,9 @@ unsafe extern "system" fn collect_window(hwnd: HWND, parameter: LPARAM) -> BOOL 
     // EnumWindows invokes this callback synchronously, so the stack-owned Vec
     // passed in LPARAM remains valid for the duration of the enumeration.
     let windows = unsafe { &mut *(parameter.0 as *mut Vec<RawWindowInfo>) };
-    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+    // Check IsWindowVisible first to short-circuit ~85-90% of invisible HWNDs
+    // before invoking IsWindow or GetWindowTextLengthW.
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return BOOL(1);
     }
 
@@ -494,12 +516,21 @@ pub fn type_text(hwnd_value: isize, text: &str) -> Result<(), Win32Error> {
 fn type_text_with_validator(
     hwnd_value: isize,
     text: &str,
+    validate: impl FnMut(HWND) -> Result<(), String>,
+    root_checked: bool,
+) -> Result<(), Win32Error> {
+    type_text_hwnd(checked_hwnd(hwnd_value)?, text, validate, root_checked)
+}
+
+fn type_text_hwnd(
+    hwnd: HWND,
+    text: &str,
     mut validate: impl FnMut(HWND) -> Result<(), String>,
     root_checked: bool,
 ) -> Result<(), Win32Error> {
-    let hwnd = checked_hwnd(hwnd_value)?;
-    let unit_count = text.encode_utf16().count();
-    if unit_count > MAX_TEXT_UTF16_UNITS {
+    // Every UTF-8 byte produces at most 1 UTF-16 code unit, so skip scanning
+    // whenever `text.len() <= MAX_TEXT_UTF16_UNITS`.
+    if text.len() > MAX_TEXT_UTF16_UNITS && text.encode_utf16().count() > MAX_TEXT_UTF16_UNITS {
         return Err(Win32Error::new(
             Win32ErrorKind::LimitExceeded,
             format!("text exceeds the {MAX_TEXT_UTF16_UNITS} UTF-16 unit limit"),
@@ -711,7 +742,7 @@ unsafe extern "system" {
 #[derive(Default)]
 pub struct TouchInjector {
     state: Mutex<TouchState>,
-    active_count: std::sync::atomic::AtomicUsize,
+    active_count: CachePadded<AtomicUsize>,
 }
 
 pub struct WindowsBackend {
@@ -960,29 +991,21 @@ impl crate::backend::ComputerBackend for WindowsBackend {
             .iter()
             .map(|window| (window.hwnd, window.process_id))
             .collect::<std::collections::HashSet<_>>();
-        let live_instances = snapshot
-            .iter()
-            .filter(|(_, handle)| {
-                raw_keys.contains(&(handle.hwnd, handle.process_id())) && handle.validate().is_ok()
-            })
-            .map(|(id, _)| id.clone())
-            .collect::<std::collections::HashSet<_>>();
-        let retired_ids = snapshot
-            .iter()
-            .filter(|(id, _)| !live_instances.contains(id))
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        let mut existing_by_key = HashMap::with_capacity(live_instances.len());
-        for (id, handle) in &snapshot {
-            if live_instances.contains(id) {
-                existing_by_key
-                    .entry((handle.hwnd, handle.process_id()))
-                    .or_insert_with(|| id.clone());
+        // Single-pass reconciliation consuming `snapshot` by value: eliminates the
+        // intermediate `live_instances` HashSet and avoids redundant WindowId clones.
+        let mut existing_by_key = HashMap::with_capacity(snapshot.len().min(raw_windows.len()));
+        let mut retired_ids = Vec::new();
+        for (id, handle) in snapshot {
+            let key = (handle.hwnd, handle.process_id());
+            if raw_keys.contains(&key) && handle.validate().is_ok() {
+                existing_by_key.entry(key).or_insert(id);
+            } else {
+                retired_ids.push(id);
             }
         }
         let mut prepared = Vec::with_capacity(raw_windows.len());
         for raw in raw_windows {
-            let existing_id = existing_by_key.get(&(raw.hwnd, raw.process_id)).cloned();
+            let existing_id = existing_by_key.remove(&(raw.hwnd, raw.process_id));
             let (window_id, identity) = if let Some(existing_id) = existing_id {
                 (existing_id, None)
             } else {
@@ -1033,8 +1056,8 @@ impl crate::backend::ComputerBackend for WindowsBackend {
 
     fn click_window(&self, window_id: &WindowId, x: i32, y: i32) -> Result<(), BackendError> {
         self.with_window(window_id, |identity| {
-            let operation_lock = identity.operation_lock();
-            let _operation = operation_lock
+            let _operation = identity
+                .operation_lock()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut target_identity = None;
@@ -1061,13 +1084,13 @@ impl crate::backend::ComputerBackend for WindowsBackend {
 
     fn type_text(&self, window_id: &WindowId, text: &str) -> Result<(), BackendError> {
         self.with_window(window_id, |identity| {
-            let operation_lock = identity.operation_lock();
-            let _operation = operation_lock
+            let _operation = identity
+                .operation_lock()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut target_identity = None;
-            type_text_with_validator(
-                identity.hwnd,
+            type_text_hwnd(
+                HWND(identity.hwnd as *mut _),
                 text,
                 |target| validate_target(identity, target, &mut target_identity),
                 true,
@@ -1167,18 +1190,6 @@ enum ActiveOverlay {
     Removed,
 }
 
-fn active_after(
-    overlay: &[Option<ActiveOverlay>; 257],
-    committed: &[Option<ActiveTouch>; 257],
-    id: u32,
-) -> Option<ActiveTouch> {
-    match overlay[id as usize] {
-        Some(ActiveOverlay::Present(active)) => Some(active),
-        Some(ActiveOverlay::Removed) => None,
-        None => committed[id as usize],
-    }
-}
-
 impl TouchInjector {
     pub fn inject_frame(&self, contacts: &[TouchContact]) -> Result<usize, Win32Error> {
         if contacts.is_empty() || contacts.len() > 10 {
@@ -1193,38 +1204,48 @@ impl TouchInjector {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut seen = [false; 257];
-        let mut overlay: [Option<ActiveOverlay>; 257] = [None; 257];
-        let mut frame = [POINTER_TYPE_INFO::default(); 10];
+        // Compact stack buffers (< 2 KiB total, avoiding Windows >4 KiB __chkstk):
+        // - `seen`: 256-bit bitset for pointer_id 1..=256 (indexed by pointer_id - 1)
+        // - `pending`: at most 10 unique mutations since contacts.len() <= 10
+        // - `frame`: uninitialized slots written strictly for 0..frame_len
+        let mut seen = [0u64; 4];
+        let mut pending = [(0u16, ActiveOverlay::Removed); 10];
+        let mut pending_len = 0_usize;
+        let mut frame = [const { MaybeUninit::<POINTER_TYPE_INFO>::uninit() }; 10];
         let mut frame_len = 0_usize;
-        let mut slot_by_id = [u32::MAX; 257];
         let mut used_slots = 0_u16;
-        for (id, active) in state.iter() {
-            slot_by_id[id as usize] = active.slot;
+        for (_, active) in state.iter() {
             used_slots |= 1_u16 << active.slot;
         }
 
         for contact in contacts {
-            if contact.pointer_id == 0
-                || contact.pointer_id > 256
-                || seen[contact.pointer_id as usize]
-            {
+            if contact.pointer_id == 0 || contact.pointer_id > 256 {
                 return Err(Win32Error::new(
                     Win32ErrorKind::InvalidArgument,
                     "pointer_id must be unique within the frame and in the range 1..=256",
                 ));
             }
-            seen[contact.pointer_id as usize] = true;
+            let bit_idx = (contact.pointer_id - 1) as usize;
+            let word = bit_idx >> 6;
+            let mask = 1_u64 << (bit_idx & 63);
+            if (seen[word] & mask) != 0 {
+                return Err(Win32Error::new(
+                    Win32ErrorKind::InvalidArgument,
+                    "pointer_id must be unique within the frame and in the range 1..=256",
+                ));
+            }
+            seen[word] |= mask;
             if !bounds.contains(contact.x, contact.y) {
                 return Err(Win32Error::new(
                     Win32ErrorKind::InvalidArgument,
                     "touch coordinates must fall inside the virtual desktop",
                 ));
             }
-            match contact.action {
-                TouchAction::Down
-                    if active_after(&overlay, &state.active, contact.pointer_id).is_some() =>
-                {
+            // Because `seen` rejects duplicate pointer IDs within the frame,
+            // `state.active[pointer_id]` is always the exact prior state.
+            let committed = state.active[contact.pointer_id as usize];
+            let slot = match contact.action {
+                TouchAction::Down if committed.is_some() => {
                     return Err(Win32Error::new(
                         Win32ErrorKind::InvalidArgument,
                         "pointer is already down",
@@ -1237,33 +1258,38 @@ impl TouchInjector {
                             "at most 10 touch contacts may be active",
                         )
                     })?;
-                    slot_by_id[contact.pointer_id as usize] = slot;
                     used_slots |= 1_u16 << slot;
-                    overlay[contact.pointer_id as usize] =
-                        Some(ActiveOverlay::Present(ActiveTouch {
+                    pending[pending_len] = (
+                        contact.pointer_id as u16,
+                        ActiveOverlay::Present(ActiveTouch {
                             slot,
                             x: contact.x,
                             y: contact.y,
-                        }));
+                        }),
+                    );
+                    pending_len += 1;
+                    slot
                 }
                 TouchAction::Move => {
-                    let Some(active) = active_after(&overlay, &state.active, contact.pointer_id)
-                    else {
+                    let Some(active) = committed else {
                         return Err(Win32Error::new(
                             Win32ErrorKind::InvalidArgument,
                             "move requires an active pointer",
                         ));
                     };
-                    overlay[contact.pointer_id as usize] =
-                        Some(ActiveOverlay::Present(ActiveTouch {
+                    pending[pending_len] = (
+                        contact.pointer_id as u16,
+                        ActiveOverlay::Present(ActiveTouch {
                             slot: active.slot,
                             x: contact.x,
                             y: contact.y,
-                        }));
+                        }),
+                    );
+                    pending_len += 1;
+                    active.slot
                 }
                 TouchAction::Up => {
-                    let Some(previous) = active_after(&overlay, &state.active, contact.pointer_id)
-                    else {
+                    let Some(previous) = committed else {
                         return Err(Win32Error::new(
                             Win32ErrorKind::InvalidArgument,
                             "up requires an active pointer",
@@ -1275,30 +1301,30 @@ impl TouchInjector {
                             "up coordinates must match the last accepted pointer location",
                         ));
                     }
-                    overlay[contact.pointer_id as usize] = Some(ActiveOverlay::Removed);
+                    pending[pending_len] = (contact.pointer_id as u16, ActiveOverlay::Removed);
+                    pending_len += 1;
+                    previous.slot
                 }
-            }
-            let slot = slot_by_id[contact.pointer_id as usize];
+            };
             let mapped = TouchContact {
                 pointer_id: slot,
                 ..*contact
             };
-            frame[frame_len] = touch_info(mapped, bounds, slot);
+            frame[frame_len].write(touch_info(mapped, bounds, slot));
             frame_len += 1;
         }
         // Submit unchanged active contacts in the same frame so the injected
         // device maintains one coherent desktop contact set across MCP calls.
         for (pointer_id, active) in state.iter() {
-            if active_after(&overlay, &state.active, pointer_id).is_some()
-                && !seen[pointer_id as usize]
-            {
+            let bit_idx = (pointer_id - 1) as usize;
+            if (seen[bit_idx >> 6] & (1_u64 << (bit_idx & 63))) == 0 {
                 if frame_len == 10 {
                     return Err(Win32Error::new(
                         Win32ErrorKind::LimitExceeded,
                         "the complete injected frame cannot exceed 10 pointer entries; release contacts before adding new ones",
                     ));
                 }
-                frame[frame_len] = touch_info(
+                frame[frame_len].write(touch_info(
                     TouchContact {
                         pointer_id,
                         action: TouchAction::Move,
@@ -1307,7 +1333,7 @@ impl TouchInjector {
                     },
                     bounds,
                     active.slot,
-                );
+                ));
                 frame_len += 1;
             }
         }
@@ -1324,28 +1350,31 @@ impl TouchInjector {
             state.device = device.0 as usize;
         }
         let device = HSYNTHETICPOINTERDEVICE(state.device as *mut _);
-        unsafe { InjectSyntheticPointerInput(device, &frame[..frame_len]) }.map_err(|error| {
+        assert!(frame_len <= 10);
+        // SAFETY: Every element in `0..frame_len` was initialized via `.write(...)`
+        // and `frame_len <= 10 == frame.len()`.
+        let frame_slice = unsafe {
+            slice::from_raw_parts(frame.as_ptr().cast::<POINTER_TYPE_INFO>(), frame_len)
+        };
+        unsafe { InjectSyntheticPointerInput(device, frame_slice) }.map_err(|error| {
             Win32Error::new(
                 Win32ErrorKind::InputPostFailed,
                 format!("InjectSyntheticPointerInput failed: {error}"),
             )
         })?;
-        for contact in contacts {
-            let id = contact.pointer_id as usize;
-            match overlay[id].take() {
-                Some(ActiveOverlay::Present(active)) => state.set_active(id as u16, active),
-                Some(ActiveOverlay::Removed) => state.remove_active(id as u16),
-                None => {}
+        for &(id, overlay) in &pending[..pending_len] {
+            match overlay {
+                ActiveOverlay::Present(active) => state.set_active(id, active),
+                ActiveOverlay::Removed => state.remove_active(id),
             }
         }
         let count = state.active_count();
-        self.active_count
-            .store(count, std::sync::atomic::Ordering::Relaxed);
+        self.active_count.0.store(count, Ordering::Relaxed);
         Ok(count)
     }
 
     pub fn active_count(&self) -> usize {
-        self.active_count.load(std::sync::atomic::Ordering::Relaxed)
+        self.active_count.0.load(Ordering::Relaxed)
     }
 
     pub fn release_all(&self) -> Result<usize, Win32Error> {
@@ -1391,8 +1420,7 @@ impl TouchInjector {
         }
         state.device = 0;
         state.clear();
-        self.active_count
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.active_count.0.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1427,11 +1455,109 @@ impl VirtualDesktop {
     }
 }
 
+#[cfg(test)]
 const VIRTUAL_DESKTOP_CACHE_TTL: Duration = Duration::from_millis(500);
+const VIRTUAL_DESKTOP_CACHE_TTL_MS: u64 = 500;
 
+#[cfg(test)]
 struct CachedVirtualDesktop {
     fetched_at: Instant,
     bounds: VirtualDesktop,
+}
+
+#[inline]
+fn pack_i32_pair(a: i32, b: i32) -> u64 {
+    (u64::from(a as u32) << 32) | u64::from(b as u32)
+}
+
+#[inline]
+fn unpack_i32_pair(packed: u64) -> (i32, i32) {
+    ((packed >> 32) as u32 as i32, packed as u32 as i32)
+}
+
+struct AtomicVirtualDesktopCache {
+    seq: AtomicU64,
+    fetched_ms_plus_one: AtomicU64,
+    left_top: AtomicU64,
+    width_height: AtomicU64,
+    refresh_lock: Mutex<()>,
+}
+
+impl AtomicVirtualDesktopCache {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            fetched_ms_plus_one: AtomicU64::new(0),
+            left_top: AtomicU64::new(0),
+            width_height: AtomicU64::new(0),
+            refresh_lock: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn try_read(&self, now_ms: u64) -> Option<VirtualDesktop> {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let fetched = self.fetched_ms_plus_one.load(Ordering::Relaxed);
+        if fetched == 0 {
+            return None;
+        }
+        let fetched_ms = fetched - 1;
+        if now_ms.saturating_sub(fetched_ms) >= VIRTUAL_DESKTOP_CACHE_TTL_MS {
+            return None;
+        }
+        let lt = self.left_top.load(Ordering::Relaxed);
+        let wh = self.width_height.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) != s1 {
+            return None;
+        }
+        let (left, top) = unpack_i32_pair(lt);
+        let (width, height) = unpack_i32_pair(wh);
+        Some(VirtualDesktop {
+            left,
+            top,
+            width,
+            height,
+        })
+    }
+
+    fn get_or_refresh(
+        &self,
+        now_ms: u64,
+        fetch: impl FnOnce() -> VirtualDesktop,
+    ) -> VirtualDesktop {
+        if let Some(bounds) = self.try_read(now_ms) {
+            return bounds;
+        }
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(bounds) = self.try_read(now_ms) {
+            return bounds;
+        }
+        let bounds = fetch();
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        fence(Ordering::Release);
+        self.left_top
+            .store(pack_i32_pair(bounds.left, bounds.top), Ordering::Relaxed);
+        self.width_height
+            .store(pack_i32_pair(bounds.width, bounds.height), Ordering::Relaxed);
+        self.fetched_ms_plus_one
+            .store(now_ms.saturating_add(1), Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+        bounds
+    }
+}
+
+fn desktop_clock_ms(now: Instant) -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let origin = *ORIGIN.get_or_init(|| now);
+    u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX - 1)
 }
 
 fn fetch_virtual_desktop_bounds() -> VirtualDesktop {
@@ -1443,6 +1569,7 @@ fn fetch_virtual_desktop_bounds() -> VirtualDesktop {
     }
 }
 
+#[cfg(test)]
 fn virtual_desktop_bounds_cached(
     cache: &Mutex<Option<CachedVirtualDesktop>>,
     now: Instant,
@@ -1465,8 +1592,9 @@ fn virtual_desktop_bounds_cached(
 }
 
 fn virtual_desktop_bounds() -> VirtualDesktop {
-    static CACHE: Mutex<Option<CachedVirtualDesktop>> = Mutex::new(None);
-    virtual_desktop_bounds_cached(&CACHE, Instant::now(), fetch_virtual_desktop_bounds)
+    static CACHE: AtomicVirtualDesktopCache = AtomicVirtualDesktopCache::new();
+    let now_ms = desktop_clock_ms(Instant::now());
+    CACHE.get_or_refresh(now_ms, fetch_virtual_desktop_bounds)
 }
 
 fn touch_info(contact: TouchContact, bounds: VirtualDesktop, slot: u32) -> POINTER_TYPE_INFO {
@@ -1730,5 +1858,125 @@ mod touch_slot_tests {
         )
         .unwrap();
         assert_eq!((dib3.width, dib3.height), (64, 16));
+    }
+
+    #[test]
+    fn atomic_virtual_desktop_cache_preserves_negative_coordinates_and_ttl() {
+        use super::{AtomicVirtualDesktopCache, VIRTUAL_DESKTOP_CACHE_TTL_MS, VirtualDesktop};
+
+        let cache = AtomicVirtualDesktopCache::new();
+        let negative_bounds = VirtualDesktop {
+            left: -2560,
+            top: -1440,
+            width: 5120,
+            height: 2880,
+        };
+        let refreshed_bounds = VirtualDesktop {
+            left: -1920,
+            top: -1080,
+            width: 3840,
+            height: 2160,
+        };
+        let mut fetches = 0usize;
+
+        let got1 = cache.get_or_refresh(100, || {
+            fetches += 1;
+            negative_bounds
+        });
+        assert_eq!(got1, negative_bounds);
+        assert_eq!(fetches, 1);
+
+        let got2 = cache.get_or_refresh(100 + VIRTUAL_DESKTOP_CACHE_TTL_MS - 1, || {
+            fetches += 1;
+            refreshed_bounds
+        });
+        assert_eq!(got2, negative_bounds);
+        assert_eq!(fetches, 1);
+
+        let got3 = cache.get_or_refresh(100 + VIRTUAL_DESKTOP_CACHE_TTL_MS, || {
+            fetches += 1;
+            refreshed_bounds
+        });
+        assert_eq!(got3, refreshed_bounds);
+        assert_eq!(fetches, 2);
+    }
+
+    #[test]
+    fn touch_pointer_id_bounds_handle_0_256_and_257_without_off_by_one() {
+        let injector = TouchInjector::default();
+        let bounds = super::virtual_desktop_bounds();
+        let (x, y) = (bounds.left, bounds.top);
+
+        // pointer_id == 0 and 257 are rejected.
+        for bad_id in [0u32, 257u32] {
+            let err = injector
+                .inject_frame(&[TouchContact {
+                    pointer_id: bad_id,
+                    action: TouchAction::Down,
+                    x,
+                    y,
+                }])
+                .unwrap_err();
+            assert_eq!(err.kind, Win32ErrorKind::InvalidArgument);
+        }
+
+        // pointer_id == 256 (max valid ID -> word 3, bit 63) must index cleanly
+        // both for duplicate rejection and for active-contact tracking.
+        injector
+            .state
+            .lock()
+            .unwrap()
+            .insert(256, ActiveTouch { slot: 0, x, y });
+        let dup_err = injector
+            .inject_frame(&[
+                TouchContact {
+                    pointer_id: 256,
+                    action: TouchAction::Move,
+                    x,
+                    y,
+                },
+                TouchContact {
+                    pointer_id: 256,
+                    action: TouchAction::Up,
+                    x,
+                    y,
+                },
+            ])
+            .unwrap_err();
+        assert_eq!(dup_err.kind, Win32ErrorKind::InvalidArgument);
+
+        // Already-down rejection at pointer_id == 256 exercises state.active[256].
+        let down_err = injector
+            .inject_frame(&[TouchContact {
+                pointer_id: 256,
+                action: TouchAction::Down,
+                x,
+                y,
+            }])
+            .unwrap_err();
+        assert_eq!(down_err.kind, Win32ErrorKind::InvalidArgument);
+    }
+
+    #[test]
+    fn ascii_fast_path_title_sort_matches_unicode_lowercase_order() {
+        let pairs = [
+            ("Alpha", "alpha"),
+            ("Bravo", "alpha"),
+            ("notepad", "Notepad++"),
+            ("Visual Studio Code", "visual studio code"),
+            ("Über", "uber"),
+            ("中文窗口", "Alpha"),
+        ];
+        for (a, b) in pairs {
+            let expected = a
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(b.chars().flat_map(char::to_lowercase));
+            assert_eq!(super::cmp_title_case_insensitive(a, b), expected);
+            assert_eq!(
+                super::cmp_title_case_insensitive(b, a),
+                expected.reverse()
+            );
+        }
     }
 }
