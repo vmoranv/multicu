@@ -738,34 +738,28 @@ impl ObservationSampler {
                 .elapsed();
             if previous < config.interval {
                 let wait = config.interval - previous;
-                let mailbox = Arc::clone(&self.mailbox);
-                let wake = tokio::task::spawn_blocking(move || {
-                    let _ = mailbox.wait_closed_timeout(wait);
-                });
                 tokio::select! {
                     () = cancellation.cancelled() => {}
-                    _ = tokio::time::sleep(wait) => {}
-                    _ = wake => {}
+                    () = tokio::time::sleep(wait) => {}
+                    () = self.mailbox.wait_closed_async() => {}
                 }
             } else {
-                // Missing or stale frame: wait for a sequence newer than the last seen
-                // frame so a fresh arrival wakes immediately without spurious notify_all churn.
+                // Missing or stale frame: wait asynchronously on mailbox
+                // notification with a bounded 5 ms fallback, avoiding
+                // per-wait `spawn_blocking` tasks and thread leaks on cancel.
                 self.counters.skipped_pacing.fetch_add(1, Ordering::Relaxed);
-                let after_seq = self
-                    .mailbox
-                    .latest_freshness()
-                    .map_or_else(
-                        || self.counters.latest_id.load(Ordering::Acquire),
-                        |(seq, _)| seq,
-                    );
-                let mailbox = Arc::clone(&self.mailbox);
-                let wake = tokio::task::spawn_blocking(move || {
-                    let _ = mailbox.wait_after(after_seq, Duration::from_millis(5));
-                });
+                let after_seq = {
+                    let seq = self.mailbox.latest_sequence();
+                    if seq > 0 {
+                        seq
+                    } else {
+                        self.counters.latest_id.load(Ordering::Acquire)
+                    }
+                };
                 tokio::select! {
                     () = cancellation.cancelled() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(5)) => {}
-                    _ = wake => {}
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                    () = self.mailbox.wait_after_async(after_seq) => {}
                 }
             }
         }
@@ -2671,5 +2665,29 @@ mod tests {
         let (_, _, actual_jpeg) = encode_snapshot_jpeg_with_luma(&px, None, 95, &mut scratch).unwrap();
         assert_eq!(scratch.curr_luma, ref_luma);
         assert_eq!(actual_jpeg, ref_jpeg);
+    }
+
+    #[tokio::test]
+    async fn next_sample_cancels_cleanly_without_blocking_leak() {
+        let mailbox = Arc::new(LatestFrameMailbox::new(64 * 64));
+        let sampler = Arc::new(ObservationSampler::new(
+            Arc::clone(&mailbox),
+            SamplerConfig {
+                interval: Duration::from_millis(100),
+                target: Some((16, 16)),
+                ..Default::default()
+            },
+        ));
+        let token = tokio_util::sync::CancellationToken::new();
+        let s = Arc::clone(&sampler);
+        let t = token.clone();
+        let waiter = tokio::spawn(async move { s.next_sample(&t).await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        token.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(res.is_none());
     }
 }

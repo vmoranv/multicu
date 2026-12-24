@@ -29,12 +29,20 @@ use std::{
     ptr,
     sync::{
         Arc, Condvar, Mutex, PoisonError,
-        atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use tokio::sync::Notify;
+
 use crate::backend::Frame;
+
+/// Pads a field to a 64-byte x86_64 cache line to prevent false sharing
+/// between independently accessed synchronization primitives and counters.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub(crate) struct CachePadded<T>(pub(crate) T);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FramePublishError {
@@ -174,6 +182,8 @@ struct State {
     latest: Option<FrameSnapshot>,
     next_sequence: u64,
     closed: bool,
+    waiters: usize,
+    closed_waiters: usize,
     sequence_observers: Vec<Arc<AtomicU64>>,
 }
 
@@ -184,10 +194,16 @@ struct State {
 /// encoding to keep their own memory use bounded as well.
 pub struct LatestFrameMailbox {
     max_pixels: u64,
-    state: Mutex<State>,
-    changed: Condvar,
+    closed: CachePadded<AtomicBool>,
+    latest_seq: CachePadded<AtomicU64>,
+    state: CachePadded<Mutex<State>>,
+    changed: CachePadded<Condvar>,
     /// Dedicated condvar so publication wakeups never wake blocked close waiters.
-    closed_changed: Condvar,
+    closed_changed: CachePadded<Condvar>,
+    /// Async wakeup for new frames or shutdown, avoiding per-wait `spawn_blocking`.
+    async_frame_notify: Notify,
+    /// Async wakeup for mailbox closure.
+    async_closed_notify: Notify,
 }
 
 impl LatestFrameMailbox {
@@ -195,14 +211,20 @@ impl LatestFrameMailbox {
         assert!(max_pixels > 0, "maximum frame pixels must be positive");
         Self {
             max_pixels,
-            state: Mutex::new(State {
+            closed: CachePadded(AtomicBool::new(false)),
+            latest_seq: CachePadded(AtomicU64::new(0)),
+            state: CachePadded(Mutex::new(State {
                 latest: None,
                 next_sequence: 1,
                 closed: false,
+                waiters: 0,
+                closed_waiters: 0,
                 sequence_observers: Vec::new(),
-            }),
-            changed: Condvar::new(),
-            closed_changed: Condvar::new(),
+            })),
+            changed: CachePadded(Condvar::new()),
+            closed_changed: CachePadded(Condvar::new()),
+            async_frame_notify: Notify::new(),
+            async_closed_notify: Notify::new(),
         }
     }
 
@@ -263,10 +285,6 @@ impl LatestFrameMailbox {
                 actual: frame.len,
             },
         )?;
-        let mapped_len = row_bytes
-            .checked_mul(frame.height as usize)
-            .map(|_| frame.len)
-            .unwrap_or(0);
         if frame.row_pitch < row_bytes
             || frame
                 .row_pitch
@@ -276,7 +294,7 @@ impl LatestFrameMailbox {
         {
             return Err(FramePublishError::InvalidBufferLength {
                 expected,
-                actual: mapped_len,
+                actual: frame.len,
             });
         }
         self.publish_pixels(FramePixels::Mapped(frame), captured_at)
@@ -287,8 +305,8 @@ impl LatestFrameMailbox {
         pixels: FramePixels,
         captured_at: Instant,
     ) -> Result<u64, FramePublishError> {
-        let evicted = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (sequence, evicted, has_waiters) = {
+            let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
             if state.closed {
                 return Err(FramePublishError::Closed);
             }
@@ -302,30 +320,47 @@ impl LatestFrameMailbox {
                 captured_at,
                 pixels,
             });
+            self.latest_seq.0.store(sequence, Ordering::Release);
             for observer in &state.sequence_observers {
                 observer.store(sequence, Ordering::Release);
             }
-            (sequence, evicted)
+            (sequence, evicted, state.waiters > 0)
         };
         // Notify waiters and drop any evicted frame outside the mutex.
-        self.changed.notify_all();
-        drop(evicted.1);
-        Ok(evicted.0)
+        if has_waiters {
+            self.changed.0.notify_all();
+        }
+        self.async_frame_notify.notify_waiters();
+        drop(evicted);
+        Ok(sequence)
     }
 
     pub fn latest(&self) -> Option<FrameSnapshot> {
+        if self.closed.0.load(Ordering::Acquire) || self.latest_seq.0.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.state
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .latest
             .clone()
     }
 
+    /// Lock-free read of the newest published sequence number (`0` before the
+    /// first frame).
+    pub fn latest_sequence(&self) -> u64 {
+        self.latest_seq.0.load(Ordering::Acquire)
+    }
+
     /// Latest frame `(sequence, captured_at)` without cloning the pixel
     /// payload, or `None` when closed or no frame has been published. One
     /// lock serves both the closed check and the freshness fields.
     pub fn latest_freshness(&self) -> Option<(u64, Instant)> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.closed.0.load(Ordering::Acquire) || self.latest_seq.0.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
             return None;
         }
@@ -338,41 +373,100 @@ impl LatestFrameMailbox {
     /// Wait for a frame newer than `after_sequence`, returning `None` on timeout
     /// or after shutdown. Intermediate frames are intentionally overwritten.
     pub fn wait_after(&self, after_sequence: u64, timeout: Duration) -> Option<FrameSnapshot> {
-        let deadline = Instant::now().checked_add(timeout)?;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut deadline: Option<Instant> = None;
+        let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(snapshot) = state.latest.as_ref()
                 && snapshot.sequence > after_sequence
             {
                 return Some(snapshot.clone());
             }
-            if state.closed {
+            if state.closed || timeout.is_zero() {
                 return None;
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let dl = match deadline {
+                Some(dl) => dl,
+                None => {
+                    let dl = Instant::now().checked_add(timeout)?;
+                    deadline = Some(dl);
+                    dl
+                }
+            };
+            let remaining = dl.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return None;
             }
-            let (next_state, result) = self
+            state.waiters += 1;
+            let (mut next_state, result) = self
                 .changed
+                .0
                 .wait_timeout(state, remaining)
                 .unwrap_or_else(PoisonError::into_inner);
+            next_state.waiters -= 1;
             state = next_state;
             if result.timed_out() {
+                // Re-check latest once after timeout in case a publish raced
+                // with the timeout expiration.
+                if let Some(snapshot) = state.latest.as_ref()
+                    && snapshot.sequence > after_sequence
+                {
+                    return Some(snapshot.clone());
+                }
                 return None;
             }
         }
     }
 
+    /// Asynchronously wait until a frame newer than `after_sequence` is
+    /// published or the mailbox closes, without spawning a blocking thread.
+    pub async fn wait_after_async(&self, after_sequence: u64) {
+        if self.is_closed() || self.latest_sequence() > after_sequence {
+            return;
+        }
+        let notified = self.async_frame_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_closed() || self.latest_sequence() > after_sequence {
+            return;
+        }
+        notified.await;
+    }
+
+    /// Asynchronously wait until the mailbox closes, without spawning a
+    /// blocking thread.
+    pub async fn wait_closed_async(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let notified = self.async_closed_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_closed() {
+            return;
+        }
+        notified.await;
+    }
+
     /// Stop accepting frames and wake any waiting consumer.
     pub fn close(&self) {
-        let evicted = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (evicted, has_waiters, has_closed_waiters) = {
+            let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
             state.closed = true;
-            state.latest.take()
+            self.closed.0.store(true, Ordering::Release);
+            (
+                state.latest.take(),
+                state.waiters > 0,
+                state.closed_waiters > 0,
+            )
         };
-        self.changed.notify_all();
-        self.closed_changed.notify_all();
+        if has_waiters {
+            self.changed.0.notify_all();
+        }
+        if has_closed_waiters {
+            self.closed_changed.0.notify_all();
+        }
+        self.async_frame_notify.notify_waiters();
+        self.async_closed_notify.notify_waiters();
         drop(evicted);
     }
 
@@ -386,7 +480,7 @@ impl LatestFrameMailbox {
     /// avoiding a per-frame observer task. The current latest sequence is
     /// published immediately if a frame already exists.
     pub fn attach_sequence_observer(&self, observer: Arc<AtomicU64>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
         let sequence = state
             .latest
             .as_ref()
@@ -405,32 +499,45 @@ impl LatestFrameMailbox {
     /// once closed. Used by blocking owners to avoid fixed-interval polling
     /// while retaining a cancellable upper bound.
     pub fn wait_closed_timeout(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now().checked_add(timeout);
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.closed.0.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut deadline: Option<Instant> = None;
+        let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if state.closed {
                 return true;
             }
-            let Some(deadline) = deadline else {
-                return state.closed;
+            if timeout.is_zero() {
+                return false;
+            }
+            let dl = match deadline {
+                Some(dl) => dl,
+                None => {
+                    let Some(dl) = Instant::now().checked_add(timeout) else {
+                        return state.closed;
+                    };
+                    deadline = Some(dl);
+                    dl
+                }
             };
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = dl.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return state.closed;
             }
-            let (next_state, _) = self
+            state.closed_waiters += 1;
+            let (mut next_state, _) = self
                 .closed_changed
+                .0
                 .wait_timeout(state, remaining)
                 .unwrap_or_else(PoisonError::into_inner);
+            next_state.closed_waiters -= 1;
             state = next_state;
         }
     }
 
     pub fn is_closed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .closed
+        self.closed.0.load(Ordering::Acquire)
     }
 }
 
@@ -532,5 +639,35 @@ mod tests {
         let third = Arc::new(AtomicU64::new(0));
         mailbox.attach_sequence_observer(Arc::clone(&third));
         assert_eq!(third.load(Ordering::Acquire), sequence);
+    }
+
+    #[tokio::test]
+    async fn async_waiters_wake_on_publish_and_close_without_lost_wakeups() {
+        let mailbox = Arc::new(LatestFrameMailbox::new(16));
+        let m_pub = Arc::clone(&mailbox);
+        let wait_frame = tokio::spawn(async move {
+            m_pub.wait_after_async(0).await;
+            m_pub.latest_sequence()
+        });
+        tokio::task::yield_now().await;
+        let seq = mailbox.publish(frame(2, 2), Instant::now()).unwrap();
+        let seen = tokio::time::timeout(Duration::from_secs(1), wait_frame)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen, seq);
+
+        let m_close = Arc::clone(&mailbox);
+        let wait_close = tokio::spawn(async move {
+            m_close.wait_closed_async().await;
+            m_close.is_closed()
+        });
+        tokio::task::yield_now().await;
+        mailbox.close();
+        let closed = tokio::time::timeout(Duration::from_secs(1), wait_close)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(closed);
     }
 }

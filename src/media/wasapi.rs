@@ -3,7 +3,10 @@
 //! Fixed PCM conversion uses the shared audio engine. Device invalidation is a
 //! terminal error requiring a new worker, so endpoint changes are never hidden.
 
-use super::audio::{AudioError, AudioQueue, CHANNELS, MAX_BLOCK_SAMPLES, PcmBlock, SAMPLE_RATE};
+use super::audio::{
+    AudioError, AudioQueue, CHANNELS, MAX_BLOCK_SAMPLES, PcmBlock, SAMPLE_RATE,
+    resize_for_overwrite,
+};
 use std::{
     sync::{
         Arc,
@@ -316,6 +319,7 @@ fn capture(
             ..AudioDeviceStats::default()
         };
         let _ = ready.send(Ok(()));
+        let mut recycled_buf: Option<Vec<i16>> = None;
         while !stop.load(Ordering::Acquire) && !queue.is_closed() {
             while unsafe { capture.GetNextPacketSize() }.map_err(device_error)? > 0 {
                 if stop.load(Ordering::Acquire) {
@@ -337,9 +341,18 @@ fn capture(
                         // fully overwritten by the device copy below, so they
                         // take a recycled buffer without the zero-fill pass.
                         let samples = if silent {
-                            queue.acquire_buffer(count)
+                            if let Some(mut buf) = recycled_buf.take() {
+                                buf.clear();
+                                buf.resize(count, 0);
+                                buf
+                            } else {
+                                queue.acquire_buffer(count)
+                            }
                         } else {
-                            let mut samples = queue.acquire_buffer_for_overwrite(count);
+                            let mut samples = match recycled_buf.take() {
+                                Some(buf) => resize_for_overwrite(buf, count),
+                                None => queue.acquire_buffer_for_overwrite(count),
+                            };
                             // SAFETY: `data` is a non-null device buffer of `frames`
                             // interleaved stereo i16 samples, validated above.
                             unsafe {
@@ -360,8 +373,12 @@ fn capture(
                 // Every successful GetBuffer is paired, including validation failures.
                 unsafe { capture.ReleaseBuffer(frames) }.map_err(device_error)?;
                 if let Some(block) = copied? {
-                    match queue.push(block) {
-                        Ok(()) => (),
+                    match queue.push_block_and_take_recycled(block) {
+                        Ok(next_buf) => {
+                            if recycled_buf.is_none() {
+                                recycled_buf = next_buf;
+                            }
+                        }
                         Err(AudioError::Closed) => break,
                         Err(error) => return Err(error),
                     }
@@ -413,19 +430,19 @@ fn playback(
         };
         let _ = ready.send(Ok(()));
         let mut pending: Option<(PcmBlock, usize)> = None;
+        let mut finished_buf: Option<Vec<i16>> = None;
         while !stop.load(Ordering::Acquire) && !queue.is_closed() {
             if pending.is_none() {
-                pending = if event_driven {
-                    queue.pop(Duration::ZERO).map(|block| (block, 0))
-                } else {
-                    queue.pop(POLL).map(|block| (block, 0))
-                };
+                let wait = if event_driven { Duration::ZERO } else { POLL };
+                pending = queue
+                    .pop_and_recycle(finished_buf.take(), wait)
+                    .map(|block| (block, 0));
             }
             if let Some((block, _)) = &pending
                 && block.captured_at.elapsed() > MAX_AGE
             {
                 if let Some((block, _)) = pending.take() {
-                    queue.recycle_buffer(block.into_samples());
+                    finished_buf = Some(block.into_samples());
                 }
                 stats.stale_blocks += 1;
                 continue;
@@ -473,7 +490,7 @@ fn playback(
             if *offset == block.samples().len()
                 && let Some((block, _)) = pending.take()
             {
-                queue.recycle_buffer(block.into_samples());
+                finished_buf = Some(block.into_samples());
             }
             if !event_driven {
                 thread::park_timeout(POLL);
