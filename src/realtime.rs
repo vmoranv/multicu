@@ -15,7 +15,7 @@ pub mod trace;
 
 use serde::de::DeserializeOwned;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
     mpsc::{SyncSender, TrySendError, sync_channel},
 };
@@ -54,7 +54,7 @@ pub struct CommandQueue<T> {
     current_lease_epoch: u64,
     controls: Arc<ControlRegistry>,
     execution_open: Arc<AtomicBool>,
-    tx: Mutex<Option<SyncSender<RealtimeEnvelope<T>>>>,
+    tx: SyncSender<Option<RealtimeEnvelope<T>>>,
 }
 
 /// Receiver that dispatches dequeued commands only through the lease fence.
@@ -63,7 +63,7 @@ pub struct CommandReceiver<T> {
     current_lease_epoch: u64,
     controls: Arc<ControlRegistry>,
     execution_open: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<RealtimeEnvelope<T>>,
+    rx: std::sync::mpsc::Receiver<Option<RealtimeEnvelope<T>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,14 +233,19 @@ where
     let writer_channel = Arc::clone(&channel);
     let writer_queue = Arc::clone(&queue);
     let writer = tokio::spawn(async move {
+        let mut buf = Vec::with_capacity(128);
         while let Some(response) = response_rx.recv().await {
-            let Ok(response) = serde_json::to_string(&response) else {
+            buf.clear();
+            if serde_json::to_writer(&mut buf, &response).is_err() {
+                continue;
+            }
+            let Ok(response) = std::str::from_utf8(&buf) else {
                 continue;
             };
             if !matches!(
                 tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    writer_channel.send_text(&response)
+                    writer_channel.send_text(response)
                 )
                 .await,
                 Ok(Ok(_))
@@ -388,7 +393,7 @@ impl<T> CommandQueue<T> {
                 current_lease_epoch,
                 controls: Arc::clone(&controls),
                 execution_open: Arc::clone(&execution_open),
-                tx: Mutex::new(Some(tx)),
+                tx,
             },
             CommandReceiver {
                 session_id,
@@ -420,20 +425,25 @@ impl<T> CommandQueue<T> {
         if !self.execution_open.load(Ordering::Acquire) {
             return Err((AdmissionError::QueueClosed, command));
         }
-        let tx = self.tx.lock().expect("command queue lock poisoned");
-        let Some(tx) = tx.as_ref() else {
-            return Err((AdmissionError::QueueClosed, command));
-        };
-        tx.try_send(command).map_err(|error| match error {
-            TrySendError::Full(cmd) => (AdmissionError::QueueFull, cmd),
-            TrySendError::Disconnected(cmd) => (AdmissionError::QueueClosed, cmd),
+        self.tx.try_send(Some(command)).map_err(|error| match error {
+            TrySendError::Full(Some(cmd)) => {
+                if !self.execution_open.load(Ordering::Acquire) {
+                    (AdmissionError::QueueClosed, cmd)
+                } else {
+                    (AdmissionError::QueueFull, cmd)
+                }
+            }
+            TrySendError::Disconnected(Some(cmd)) => (AdmissionError::QueueClosed, cmd),
+            TrySendError::Full(None) | TrySendError::Disconnected(None) => {
+                unreachable!("admit_or_return only sends Some(command)")
+            }
         })
     }
 
     /// Close this session's command admission and disconnect its receiver.
     pub fn shutdown(&self) {
         self.execution_open.store(false, Ordering::Release);
-        self.tx.lock().expect("command queue lock poisoned").take();
+        let _ = self.tx.try_send(None);
     }
 }
 
@@ -455,8 +465,21 @@ impl<T> CommandReceiver<T> {
         submit: impl FnOnce(RealtimeEnvelope<T>) -> R,
         rejected: impl FnOnce(String, DispatchError),
     ) -> Result<R, DispatchError> {
-        let command = self.rx.recv().map_err(|_| DispatchError::Closed)?;
-        self.execute(command, submit, rejected)
+        match self.rx.try_recv() {
+            Ok(Some(command)) => return self.execute(command, submit, rejected),
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(DispatchError::Closed);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if !self.execution_open.load(Ordering::Acquire) {
+                    return Err(DispatchError::Closed);
+                }
+            }
+        }
+        match self.rx.recv() {
+            Ok(Some(command)) => self.execute(command, submit, rejected),
+            Ok(None) | Err(_) => Err(DispatchError::Closed),
+        }
     }
 
     /// Dequeue and submit one command without waiting. Validation happens after
@@ -465,11 +488,19 @@ impl<T> CommandReceiver<T> {
         &self,
         submit: impl FnOnce(RealtimeEnvelope<T>) -> R,
     ) -> Result<R, DispatchError> {
-        let command = self.rx.try_recv().map_err(|error| match error {
-            std::sync::mpsc::TryRecvError::Empty => DispatchError::Empty,
-            std::sync::mpsc::TryRecvError::Disconnected => DispatchError::Closed,
-        })?;
-        self.execute(command, submit, |_, _| {})
+        match self.rx.try_recv() {
+            Ok(Some(command)) => self.execute(command, submit, |_, _| {}),
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(DispatchError::Closed)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if !self.execution_open.load(Ordering::Acquire) {
+                    Err(DispatchError::Closed)
+                } else {
+                    Err(DispatchError::Empty)
+                }
+            }
+        }
     }
 
     fn execute<R>(
@@ -486,25 +517,120 @@ impl<T> CommandReceiver<T> {
             rejected(command.command_id, DispatchError::StaleLeaseEpoch);
             return Err(DispatchError::StaleLeaseEpoch);
         }
-        let command_id = command.command_id.clone();
-        let result = self
-            .controls
-            .run_if_epoch_authorized(command.lease_epoch, || {
-                if !self.execution_open.load(Ordering::Acquire) {
-                    return None;
-                }
-                Some(submit(command))
-            });
+        let lease_epoch = command.lease_epoch;
+        let mut command = Some(command);
+        let result = self.controls.run_if_epoch_authorized(lease_epoch, || {
+            if !self.execution_open.load(Ordering::Acquire) {
+                return None;
+            }
+            Some(submit(command.take().expect("command present")))
+        });
         match result {
             Ok(Some(result)) => Ok(result),
             Ok(None) => {
+                let command_id = command.map(|c| c.command_id).unwrap_or_default();
                 rejected(command_id, DispatchError::Closed);
                 Err(DispatchError::Closed)
             }
             Err(_) => {
+                let command_id = command.map(|c| c.command_id).unwrap_or_default();
                 rejected(command_id, DispatchError::StaleLeaseEpoch);
                 Err(DispatchError::StaleLeaseEpoch)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod command_queue_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn sample_envelope(epoch: u64, id: &str) -> RealtimeEnvelope<u64> {
+        RealtimeEnvelope {
+            session_id: "sess".into(),
+            lease_epoch: epoch,
+            observation_id: "1".into(),
+            command_id: id.into(),
+            payload: 7,
+        }
+    }
+
+    #[test]
+    fn shutdown_on_full_queue_never_blocks_receiver_or_returns_empty() {
+        let controls = Arc::new(ControlRegistry::default());
+        let lease = controls.acquire("test").unwrap();
+        let (queue, receiver) =
+            CommandQueue::bounded(Arc::clone(&controls), "sess", 1, lease.lease_epoch);
+        queue.admit(sample_envelope(lease.lease_epoch, "c1")).unwrap();
+        assert_eq!(
+            queue.admit(sample_envelope(lease.lease_epoch, "c2")),
+            Err(AdmissionError::QueueFull)
+        );
+        queue.shutdown();
+        assert_eq!(
+            queue.admit(sample_envelope(lease.lease_epoch, "c3")),
+            Err(AdmissionError::QueueClosed)
+        );
+        // Draining the queued item sees Closed, and subsequent blocking recv also returns Closed.
+        let mut rejected_ids = Vec::new();
+        assert_eq!(
+            receiver.execute_next_with_rejection(
+                |_| unreachable!("shutdown must fence queued command"),
+                |id, err| rejected_ids.push((id, err)),
+            ),
+            Err(DispatchError::Closed)
+        );
+        assert_eq!(rejected_ids, vec![("c1".to_owned(), DispatchError::Closed)]);
+        assert_eq!(receiver.try_execute_next(|_| ()), Err(DispatchError::Closed));
+        assert_eq!(receiver.execute_next(|_| ()), Err(DispatchError::Closed));
+    }
+
+    #[test]
+    fn concurrent_admit_shutdown_and_execute_next_always_terminates() {
+        let controls = Arc::new(ControlRegistry::default());
+        let lease = controls.acquire("stress").unwrap();
+        for round in 0..64u32 {
+            let cap = if round % 2 == 0 { 1 } else { 4 };
+            let (queue, receiver) =
+                CommandQueue::bounded(Arc::clone(&controls), "sess", cap, lease.lease_epoch);
+            let queue = Arc::new(queue);
+            let barrier = Arc::new(Barrier::new(3));
+
+            let q_prod = Arc::clone(&queue);
+            let b_prod = Arc::clone(&barrier);
+            let epoch = lease.lease_epoch;
+            let producer = std::thread::spawn(move || {
+                b_prod.wait();
+                for i in 0..200 {
+                    match q_prod.admit(sample_envelope(epoch, &format!("c-{i}"))) {
+                        Ok(()) | Err(AdmissionError::QueueFull) => {}
+                        Err(AdmissionError::QueueClosed) => break,
+                        Err(other) => panic!("unexpected admission error: {other:?}"),
+                    }
+                }
+            });
+
+            let q_shut = Arc::clone(&queue);
+            let b_shut = Arc::clone(&barrier);
+            let closer = std::thread::spawn(move || {
+                b_shut.wait();
+                if round % 3 == 0 {
+                    std::thread::yield_now();
+                }
+                q_shut.shutdown();
+            });
+
+            barrier.wait();
+            loop {
+                match receiver.execute_next(|env| env.payload) {
+                    Ok(7) => {}
+                    Err(DispatchError::Closed) => break,
+                    other => panic!("unexpected dispatch outcome: {other:?}"),
+                }
+            }
+            producer.join().unwrap();
+            closer.join().unwrap();
         }
     }
 }

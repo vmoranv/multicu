@@ -14,7 +14,7 @@ use std::{
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -29,7 +29,7 @@ use crate::media::observation::{
     ObservationDiffMeta,
 };
 
-use super::model_adapter::{ProposedAction, format_compact_norm1000, pixel_to_norm1000};
+use super::model_adapter::{ProposedAction, pixel_to_norm1000};
 
 pub const TRACE_SCHEMA_VERSION: u32 = 1;
 
@@ -208,15 +208,79 @@ pub struct TraceCycleInput<'a> {
 }
 
 struct RecorderLinkState {
-    last_frame_path: Option<String>,
     last_observation_id: Option<u64>,
+}
+
+const TRACE_QUEUE_CAPACITY: usize = 256;
+const TRACE_BUF_WRITER_CAPACITY: usize = 64 * 1024;
+const MAX_RECYCLED_BUFFERS: usize = 16;
+const MAX_RECYCLED_BUFFER_CAP: usize = 512 * 1024;
+
+#[derive(Default)]
+struct BufferPool {
+    json_lines: Mutex<Vec<Vec<u8>>>,
+    media_bufs: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BufferPool {
+    fn take_json(&self) -> Vec<u8> {
+        let mut buf = self
+            .json_lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(512));
+        buf.clear();
+        buf
+    }
+
+    fn return_json(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_RECYCLED_BUFFER_CAP {
+            return;
+        }
+        buf.clear();
+        let mut pool = self
+            .json_lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < MAX_RECYCLED_BUFFERS {
+            pool.push(buf);
+        }
+    }
+
+    fn take_media(&self, min_cap: usize) -> Vec<u8> {
+        let mut buf = self
+            .media_bufs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(min_cap));
+        buf.clear();
+        if buf.capacity() < min_cap {
+            buf.reserve(min_cap);
+        }
+        buf
+    }
+
+    fn return_media(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_RECYCLED_BUFFER_CAP {
+            return;
+        }
+        buf.clear();
+        let mut pool = self
+            .media_bufs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < MAX_RECYCLED_BUFFERS {
+            pool.push(buf);
+        }
+    }
 }
 
 enum TraceCommand {
     Step {
-        frame_abs: PathBuf,
+        observation_id: u64,
         frame_bytes: Vec<u8>,
-        audio_abs: Option<PathBuf>,
         audio_bytes: Option<Vec<u8>>,
         json_line: Vec<u8>,
     },
@@ -224,7 +288,167 @@ enum TraceCommand {
     Shutdown,
 }
 
-const TRACE_QUEUE_CAPACITY: usize = 256;
+#[inline]
+fn write_decimal_padded8(mut n: u64, out: &mut [u8], start: usize) -> usize {
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    loop {
+        pos -= 1;
+        digits[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let digit_len = digits.len() - pos;
+    let pad = 8usize.saturating_sub(digit_len);
+    for slot in &mut out[start..start + pad] {
+        *slot = b'0';
+    }
+    let d_start = start + pad;
+    out[d_start..d_start + digit_len].copy_from_slice(&digits[pos..]);
+    d_start + digit_len
+}
+
+#[inline]
+fn format_rel_path<'a>(
+    prefix: &[u8],
+    observation_id: u64,
+    suffix: &[u8],
+    buf: &'a mut [u8; 32],
+) -> &'a str {
+    buf[..prefix.len()].copy_from_slice(prefix);
+    let end = write_decimal_padded8(observation_id, buf, prefix.len());
+    buf[end..end + suffix.len()].copy_from_slice(suffix);
+    let total = end + suffix.len();
+    // Prefix, ASCII digits, and suffix are strictly ASCII.
+    std::str::from_utf8(&buf[..total]).expect("ASCII trace relative path")
+}
+
+#[inline]
+fn format_diff_mask_hex(mask: [u64; 3]) -> [u8; 48] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 48];
+    for (word_idx, &word) in mask.iter().enumerate() {
+        let base = word_idx * 16;
+        for nibble in 0..16 {
+            let shift = 60 - nibble * 4;
+            out[base + nibble] = HEX[((word >> shift) & 0xF) as usize];
+        }
+    }
+    out
+}
+
+#[inline]
+fn format_compact_click(x: u16, y: u16, buf: &mut [u8; 16]) -> &str {
+    let mut pos = 0usize;
+    buf[0] = b'c';
+    buf[1] = b' ';
+    pos += 2;
+    for (idx, val) in [x, y].into_iter().enumerate() {
+        if idx == 1 {
+            buf[pos] = b' ';
+            pos += 1;
+        }
+        let mut digits = [0u8; 5];
+        let mut n = val;
+        let mut dpos = digits.len();
+        loop {
+            dpos -= 1;
+            digits[dpos] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let len = digits.len() - dpos;
+        buf[pos..pos + len].copy_from_slice(&digits[dpos..]);
+        pos += len;
+    }
+    std::str::from_utf8(&buf[..pos]).expect("ASCII click compact format")
+}
+
+/// Borrowed zero-copy serialization mirror of [`TraceStep`].
+#[derive(Serialize)]
+struct TraceObsRecordRef<'a> {
+    frame_path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prev_frame_path: Option<&'a str>,
+    width: u32,
+    height: u32,
+    source_width: u32,
+    source_height: u32,
+    is_keyframe: bool,
+    diff_mask_hex: &'a str,
+    changed_tiles: u16,
+    change_ratio_bps: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed_bbox: Option<[u16; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_path: Option<&'a str>,
+    vad_active: bool,
+}
+
+#[derive(Serialize)]
+struct TraceTaskRecordRef<'a> {
+    instruction: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subgoal_hint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subgoal_roi: Option<[u16; 4]>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TraceActionRecordRef<'a> {
+    Noop,
+    Click { x: u16, y: u16 },
+    TypeText { text: &'a str },
+}
+
+#[derive(Serialize)]
+struct TraceDecisionRecordRef<'a> {
+    tier: TraceDecisionTier,
+    source: &'a str,
+    model_id: &'a str,
+    coord_space: &'a str,
+    action: TraceActionRecordRef<'a>,
+    compact: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    escalate_reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct TraceExecutionRecordRef<'a> {
+    outcome: TraceOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_category: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    post_observation_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    post_change_tiles: Option<u16>,
+}
+
+#[derive(Serialize)]
+struct TraceStepRef<'a> {
+    v: u32,
+    step_id: u64,
+    mono_ts_us: u64,
+    observation_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prev_observation_id: Option<u64>,
+    interrupt_gen: u64,
+    obs: TraceObsRecordRef<'a>,
+    task: TraceTaskRecordRef<'a>,
+    decision: TraceDecisionRecordRef<'a>,
+    timing_us: TraceTimingUs,
+    execution: TraceExecutionRecordRef<'a>,
+}
+
+const FULL_MASK_HEX: &str = "ffffffffffffffffffffffffffffffff00000000ffffffff";
+const ZERO_MASK_HEX: &str = "000000000000000000000000000000000000000000000000";
 
 fn write_file_if_new(path: &Path, bytes: &[u8]) {
     if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(path) {
@@ -232,7 +456,14 @@ fn write_file_if_new(path: &Path, bytes: &[u8]) {
     }
 }
 
-fn writer_loop(mut writer: BufWriter<File>, rx: mpsc::Receiver<TraceCommand>) {
+fn writer_loop(
+    mut writer: BufWriter<File>,
+    mut frames_path: PathBuf,
+    mut audio_path: PathBuf,
+    rx: mpsc::Receiver<TraceCommand>,
+    pool: Arc<BufferPool>,
+) {
+    let mut name_buf = [0u8; 32];
     loop {
         let Ok(cmd) = rx.recv() else {
             let _ = writer.flush();
@@ -244,22 +475,29 @@ fn writer_loop(mut writer: BufWriter<File>, rx: mpsc::Receiver<TraceCommand>) {
         while let Some(current) = pending.take() {
             match current {
                 TraceCommand::Step {
-                    frame_abs,
+                    observation_id,
                     frame_bytes,
-                    audio_abs,
                     audio_bytes,
                     json_line,
                 } => {
                     if !frame_bytes.is_empty() {
-                        write_file_if_new(&frame_abs, &frame_bytes);
+                        let name = format_rel_path(b"", observation_id, b".jpg", &mut name_buf);
+                        frames_path.push(name);
+                        write_file_if_new(&frames_path, &frame_bytes);
+                        frames_path.pop();
                     }
-                    if let (Some(a_path), Some(a_bytes)) = (audio_abs, audio_bytes)
-                        && !a_bytes.is_empty()
-                    {
-                        write_file_if_new(&a_path, &a_bytes);
+                    pool.return_media(frame_bytes);
+                    if let Some(a_bytes) = audio_bytes {
+                        if !a_bytes.is_empty() {
+                            let name = format_rel_path(b"", observation_id, b".wav", &mut name_buf);
+                            audio_path.push(name);
+                            write_file_if_new(&audio_path, &a_bytes);
+                            audio_path.pop();
+                        }
+                        pool.return_media(a_bytes);
                     }
                     let _ = writer.write_all(&json_line);
-                    let _ = writer.write_all(b"\n");
+                    pool.return_json(json_line);
                     should_flush = true;
                 }
                 TraceCommand::Flush(ack) => {
@@ -293,6 +531,7 @@ pub struct TraceRecorder {
     started_at: Instant,
     next_step_id: AtomicU64,
     link_state: Mutex<RecorderLinkState>,
+    pool: Arc<BufferPool>,
     tx: Option<mpsc::SyncSender<TraceCommand>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -349,9 +588,21 @@ impl TraceRecorder {
             .open(session_dir.join("events.jsonl"))
             .map_err(|e| format!("open trace events.jsonl: {e}"))?;
         let (tx, rx) = mpsc::sync_channel(TRACE_QUEUE_CAPACITY);
+        let pool = Arc::new(BufferPool::default());
+        let worker_pool = Arc::clone(&pool);
+        let frames_dir = session_dir.join("frames");
+        let audio_dir = session_dir.join("audio");
         let worker = thread::Builder::new()
             .name("multicu-trace-writer".into())
-            .spawn(move || writer_loop(BufWriter::new(file), rx))
+            .spawn(move || {
+                writer_loop(
+                    BufWriter::with_capacity(TRACE_BUF_WRITER_CAPACITY, file),
+                    frames_dir,
+                    audio_dir,
+                    rx,
+                    worker_pool,
+                )
+            })
             .map_err(|e| format!("spawn trace writer thread: {e}"))?;
 
         Ok(Self {
@@ -360,9 +611,9 @@ impl TraceRecorder {
             started_at: Instant::now(),
             next_step_id: AtomicU64::new(1),
             link_state: Mutex::new(RecorderLinkState {
-                last_frame_path: None,
                 last_observation_id: None,
             }),
+            pool,
             tx: Some(tx),
             worker: Some(worker),
         })
@@ -391,89 +642,102 @@ impl TraceRecorder {
             .as_micros()
             .min(u128::from(u64::MAX)) as u64;
 
-        let frame_rel = format!("frames/{:08}.jpg", input.observation_id);
-        let frame_abs = self.session_dir.join(&frame_rel);
-        let (audio_rel, audio_abs, audio_bytes) = match input.audio_wav {
+        let mut frame_rel_buf = [0u8; 32];
+        let frame_rel = format_rel_path(b"frames/", input.observation_id, b".jpg", &mut frame_rel_buf);
+
+        let mut audio_rel_buf = [0u8; 32];
+        let (audio_rel, audio_bytes) = match input.audio_wav {
             Some(wav) if !wav.is_empty() => {
-                let rel = format!("audio/{:08}.wav", input.observation_id);
-                let abs = self.session_dir.join(&rel);
-                (Some(rel), Some(abs), Some(wav.to_vec()))
+                let rel =
+                    format_rel_path(b"audio/", input.observation_id, b".wav", &mut audio_rel_buf);
+                let mut buf = self.pool.take_media(wav.len());
+                buf.extend_from_slice(wav);
+                (Some(rel), Some(buf))
             }
-            _ => (None, None, None),
+            _ => (None, None),
         };
 
-        let sanitized_action = match input.action {
-            ProposedAction::TypeText { .. } if self.config.redact_typed_text => {
-                ProposedAction::TypeText {
-                    text: "[REDACTED]".into(),
-                }
+        let mut compact_click_buf = [0u8; 16];
+        let mut compact_type_owned: Option<String> = None;
+        let (action_record, compact): (TraceActionRecordRef<'_>, &str) = match input.action {
+            ProposedAction::Noop => (TraceActionRecordRef::Noop, "n"),
+            ProposedAction::Click { x, y } => {
+                let nx = pixel_to_norm1000(*x, input.width);
+                let ny = pixel_to_norm1000(*y, input.height);
+                (
+                    TraceActionRecordRef::Click { x: nx, y: ny },
+                    format_compact_click(nx, ny, &mut compact_click_buf),
+                )
             }
-            other => other.clone(),
+            ProposedAction::TypeText { text } => {
+                let text_ref: &str = if self.config.redact_typed_text {
+                    "[REDACTED]"
+                } else {
+                    text.as_str()
+                };
+                let compact_ref: &str = if self.config.redact_typed_text {
+                    "t [REDACTED]"
+                } else {
+                    let mut s = String::with_capacity(text_ref.len() + 2);
+                    s.push_str("t ");
+                    s.push_str(text_ref);
+                    compact_type_owned.insert(s).as_str()
+                };
+                (TraceActionRecordRef::TypeText { text: text_ref }, compact_ref)
+            }
         };
 
-        let compact = format_compact_norm1000(&sanitized_action, input.width, input.height);
-        let action_record = match &sanitized_action {
-            ProposedAction::Noop => TraceActionRecord::Noop,
-            ProposedAction::Click { x, y } => TraceActionRecord::Click {
-                x: pixel_to_norm1000(*x, input.width),
-                y: pixel_to_norm1000(*y, input.height),
-            },
-            ProposedAction::TypeText { text } => TraceActionRecord::TypeText { text: text.clone() },
-        };
-
-        let (prev_frame_path, prev_observation_id) = {
+        let (prev_frame_obs_id, prev_observation_id) = {
             let mut guard = self
                 .link_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let prev_frame_path = guard.last_frame_path.replace(frame_rel.clone());
-            let prev_obs = input
-                .diff
-                .and_then(|d| d.prev_observation_id)
-                .or(guard.last_observation_id);
+            let prev_link = guard.last_observation_id;
+            let prev_obs = input.diff.and_then(|d| d.prev_observation_id).or(prev_link);
             guard.last_observation_id = Some(input.observation_id);
-            (prev_frame_path, prev_obs)
+            (prev_link, prev_obs)
         };
+        let mut prev_frame_buf = [0u8; 32];
+        let prev_frame_path = prev_frame_obs_id
+            .map(|id| format_rel_path(b"frames/", id, b".jpg", &mut prev_frame_buf));
 
+        let mask_hex_buf: [u8; 48];
         let (is_keyframe, diff_mask_hex, changed_tiles, change_ratio_bps, changed_bbox) =
             match input.diff {
-                Some(diff) => (
-                    diff.is_keyframe,
-                    diff.diff_mask_hex(),
-                    diff.changed_tiles,
-                    diff.change_ratio_bps,
-                    diff.changed_bbox,
-                ),
+                Some(diff) => {
+                    mask_hex_buf = format_diff_mask_hex(diff.diff_mask);
+                    (
+                        diff.is_keyframe,
+                        std::str::from_utf8(&mask_hex_buf).expect("ASCII hex"),
+                        diff.changed_tiles,
+                        diff.change_ratio_bps,
+                        diff.changed_bbox,
+                    )
+                }
                 None => {
                     if prev_observation_id.is_none() {
                         let total_tiles = u16::from(DIFF_GRID_COLS) * u16::from(DIFF_GRID_ROWS);
-                        let full_hex = format!(
-                            "{:016x}{:016x}{:016x}",
-                            u64::MAX,
-                            u64::MAX,
-                            (1u64 << (total_tiles - 128)) - 1
-                        );
                         (
                             true,
-                            full_hex,
+                            FULL_MASK_HEX,
                             total_tiles,
                             10_000,
                             Some([0, 0, 1000, 1000]),
                         )
                     } else {
-                        (false, "0".repeat(48), 0, 0, None)
+                        (false, ZERO_MASK_HEX, 0, 0, None)
                     }
                 }
             };
 
-        let step = TraceStep {
+        let step = TraceStepRef {
             v: TRACE_SCHEMA_VERSION,
             step_id,
             mono_ts_us,
             observation_id: input.observation_id,
             prev_observation_id,
             interrupt_gen: input.interrupt_gen,
-            obs: TraceObsRecord {
+            obs: TraceObsRecordRef {
                 frame_path: frame_rel,
                 prev_frame_path,
                 width: input.width,
@@ -488,16 +752,16 @@ impl TraceRecorder {
                 vad_active: audio_rel.is_some(),
                 audio_path: audio_rel,
             },
-            task: TraceTaskRecord {
-                instruction: input.instruction.to_owned(),
+            task: TraceTaskRecordRef {
+                instruction: input.instruction,
                 subgoal_hint: None,
                 subgoal_roi: None,
             },
-            decision: TraceDecisionRecord {
+            decision: TraceDecisionRecordRef {
                 tier: self.config.default_tier,
-                source: self.config.source.clone(),
-                model_id: self.config.model_id.clone(),
-                coord_space: "window_client_norm_1000".into(),
+                source: &self.config.source,
+                model_id: &self.config.model_id,
+                coord_space: "window_client_norm_1000",
                 action: action_record,
                 compact,
                 confidence: None,
@@ -507,23 +771,28 @@ impl TraceRecorder {
                 inference: input.inference_us,
                 act_submit: input.act_submit_us,
             },
-            execution: TraceExecutionRecord {
+            execution: TraceExecutionRecordRef {
                 outcome: input.outcome,
-                error_category: input.error_category,
+                error_category: input.error_category.as_deref(),
                 post_observation_id: None,
                 post_change_tiles: None,
             },
         };
 
-        let json_line =
-            serde_json::to_vec(&step).map_err(|e| format!("serialize trace step: {e}"))?;
+        let mut json_line = self.pool.take_json();
+        serde_json::to_writer(&mut json_line, &step)
+            .map_err(|e| format!("serialize trace step: {e}"))?;
+        json_line.push(b'\n');
+
+        let mut frame_bytes = self.pool.take_media(input.jpeg.len());
+        frame_bytes.extend_from_slice(input.jpeg);
+
         let Some(tx) = &self.tx else {
             return Err("trace writer stopped".into());
         };
         tx.send(TraceCommand::Step {
-            frame_abs,
-            frame_bytes: input.jpeg.to_vec(),
-            audio_abs,
+            observation_id: input.observation_id,
+            frame_bytes,
             audio_bytes,
             json_line,
         })
@@ -689,6 +958,69 @@ mod tests {
         assert_eq!(lines[1].obs.diff_mask_hex, "0".repeat(48));
         assert_eq!(lines[1].obs.changed_tiles, 0);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trace_recorder_stack_formatters_match_reference_and_handle_u64_max_and_redaction() {
+        let mask = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0x0000_0000_00ff_00aa];
+        let diff = ObservationDiffMeta {
+            prev_observation_id: None,
+            is_keyframe: false,
+            grid_cols: DIFF_GRID_COLS,
+            grid_rows: DIFF_GRID_ROWS,
+            diff_mask: mask,
+            changed_tiles: 3,
+            change_ratio_bps: 187,
+            changed_bbox: Some([10, 20, 30, 40]),
+        };
+        let stack_hex = format_diff_mask_hex(mask);
+        assert_eq!(std::str::from_utf8(&stack_hex).unwrap(), diff.diff_mask_hex());
+
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            format_rel_path(b"frames/", u64::MAX, b".jpg", &mut buf),
+            format!("frames/{:08}.jpg", u64::MAX)
+        );
+
+        let root =
+            std::env::temp_dir().join(format!("multicu-trace-redact-{}", uuid::Uuid::new_v4()));
+        let mut cfg = TraceRecorderConfig::new(&root, "redact-session");
+        cfg.redact_typed_text = true;
+        let recorder = TraceRecorder::create(cfg).unwrap();
+        recorder
+            .record_cycle(TraceCycleInput {
+                observation_id: u64::MAX,
+                width: 320,
+                height: 200,
+                source_width: 1280,
+                source_height: 800,
+                jpeg: &[0xFF, 0xD8, 0xFF, 0xD9],
+                audio_wav: None,
+                diff: Some(diff),
+                interrupt_gen: 0,
+                instruction: "enter password",
+                action: &ProposedAction::TypeText {
+                    text: "secret123".into(),
+                },
+                inference_us: 500,
+                act_submit_us: 100,
+                outcome: TraceOutcome::Submitted,
+                error_category: None,
+            })
+            .unwrap();
+        recorder.flush().unwrap();
+        let content = fs::read_to_string(recorder.session_dir().join("events.jsonl")).unwrap();
+        let step: TraceStep = serde_json::from_str(content.trim()).unwrap();
+        assert_eq!(step.obs.frame_path, format!("frames/{:08}.jpg", u64::MAX));
+        assert_eq!(step.obs.diff_mask_hex, diff.diff_mask_hex());
+        assert_eq!(step.decision.compact, "t [REDACTED]");
+        assert_eq!(
+            step.decision.action,
+            TraceActionRecord::TypeText {
+                text: "[REDACTED]".into()
+            }
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

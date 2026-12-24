@@ -5,7 +5,7 @@ use super::{
     action::{RealtimeAction, RealtimeActionExecutor},
     session::{
         AudioCaptureSource, RealtimeSessionConfig, RealtimeSessionManager, SessionError,
-        SessionMediaContext, SessionMediaFactory, SessionMediaTask, TypedRealtimeCommandExecutor,
+        SessionMediaContext, SessionMediaFactory, SessionMediaTask,
     },
 };
 use crate::{
@@ -17,20 +17,9 @@ use crate::{
     },
 };
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
-use std::{
-    collections::HashMap,
-    future::Future,
-    sync::{Arc, Mutex, PoisonError},
-    time::Duration,
-};
+use std::{future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 use webrtc::peer_connection::PeerConnection;
-
-struct Binding {
-    execute: Arc<RealtimeActionExecutor>,
-    cancellation: CancellationToken,
-}
-type Bindings = Arc<Mutex<HashMap<String, Binding>>>;
 
 /// Zero-`Value` fast path that deserializes raw DataChannel JSON bytes straight
 /// into `RealtimeEnvelope<RealtimeAction>`.
@@ -73,31 +62,10 @@ fn build_manager(
     application: Arc<ComputerUseApplication>,
     config: RealtimeSessionConfig,
 ) -> Result<RealtimeSessionManager, SessionError> {
-    let bindings: Bindings = Arc::new(Mutex::new(HashMap::new()));
-    let execute_bindings = Arc::clone(&bindings);
-    let execute: TypedRealtimeCommandExecutor =
-        Arc::new(move |command: RealtimeEnvelope<RealtimeAction>| {
-            let (executor, cancellation) = {
-                let map = execute_bindings
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let binding = map.get(&command.session_id).ok_or("media_not_ready")?;
-                (Arc::clone(&binding.execute), binding.cancellation.clone())
-            };
-            if cancellation.is_cancelled() {
-                return Err("session_closed".into());
-            }
-            executor.execute(command)
-        });
     let controls = application.control_registry();
-    let factory: SessionMediaFactory = Arc::new(move |context| {
-        Box::pin(start(
-            Arc::clone(&application),
-            Arc::clone(&bindings),
-            context,
-        ))
-    });
-    RealtimeSessionManager::with_typed_config(controls, execute, Some(factory), config)
+    let factory: SessionMediaFactory =
+        Arc::new(move |context| Box::pin(start(Arc::clone(&application), context)));
+    RealtimeSessionManager::with_desktop_factory(controls, factory, config)
 }
 
 /// Cancels workers already started if subsequent initialization fails or the
@@ -153,7 +121,6 @@ async fn codec(
 
 async fn start(
     application: Arc<ComputerUseApplication>,
-    bindings: Bindings,
     context: SessionMediaContext,
 ) -> Result<Vec<SessionMediaTask>, String> {
     let cancellation = context.cancellation.clone();
@@ -201,17 +168,7 @@ async fn start(
         Arc::clone(&mailbox),
         Some(video_control),
     ));
-    let id = context.session_id.clone();
-    bindings
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(
-            id.clone(),
-            Binding {
-                execute,
-                cancellation: cancellation.clone(),
-            },
-        );
+    let _ = context.action_executor.set(execute);
     let capture_token = cancellation.clone();
     let capture_mailbox = Arc::clone(&mailbox);
     let capture_worker = tokio::task::spawn_blocking(move || {
@@ -219,10 +176,6 @@ async fn start(
             capture_mailbox.wait_closed_timeout(Duration::from_secs(3600));
         }
         capture_token.cancel();
-        bindings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
         capture_mailbox.close();
         capture.stop().map_err(|e| e.to_string())
     });

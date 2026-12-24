@@ -5,7 +5,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex, PoisonError, Weak,
+        Arc, Mutex, OnceLock, PoisonError, Weak,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -58,6 +58,7 @@ pub type TypedRealtimeCommandExecutor = Arc<
 enum CommandDispatcher {
     Json(RealtimeCommandExecutor),
     Typed(TypedRealtimeCommandExecutor),
+    Direct,
 }
 
 enum SessionCommandHandle {
@@ -133,43 +134,40 @@ pub struct SessionMediaContext {
     pub latest_observation_id: Arc<AtomicU64>,
     /// Optional media-worker counters published through `computer.stream.status`.
     pub telemetry: Arc<SessionMediaTelemetry>,
+    /// Per-session direct action executor slot populated by the desktop media
+    /// factory so DataChannel dispatch avoids any global mutex or map lookup.
+    pub(crate) action_executor: Arc<OnceLock<Arc<super::action::RealtimeActionExecutor>>>,
 }
 
 /// Media-worker counters published through `computer.stream.status`.
 ///
-/// The media factory records counters here without an extra per-frame task or
-/// callback: `computer.stream.status` reads them on demand.
+/// The media factory records counters here once per session without an extra
+/// per-frame task or callback: `computer.stream.status` and `observe` read them
+/// lock-free on demand.
 #[derive(Default)]
 pub struct SessionMediaTelemetry {
-    video: Mutex<Option<Arc<VideoSenderStatistics>>>,
-    audio: Mutex<Option<RealtimeAudioSenderMetrics>>,
-    observation: Mutex<Option<Arc<crate::media::observation::ObservationSampler>>>,
+    video: OnceLock<Arc<VideoSenderStatistics>>,
+    audio: OnceLock<RealtimeAudioSenderMetrics>,
+    observation: OnceLock<Arc<crate::media::observation::ObservationSampler>>,
 }
 
 impl SessionMediaTelemetry {
     pub fn set_video(&self, statistics: Arc<VideoSenderStatistics>) {
-        *self.video.lock().unwrap_or_else(PoisonError::into_inner) = Some(statistics);
+        let _ = self.video.set(statistics);
     }
 
     pub fn set_audio(&self, metrics: RealtimeAudioSenderMetrics) {
-        *self.audio.lock().unwrap_or_else(PoisonError::into_inner) = Some(metrics);
+        let _ = self.audio.set(metrics);
     }
 
     pub fn set_observation(&self, sampler: Arc<crate::media::observation::ObservationSampler>) {
-        *self
-            .observation
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(sampler);
+        let _ = self.observation.set(sampler);
     }
 
     /// Sample the session's latest captured frame for a model adapter.
     /// Returns `None` when the session has no realtime capture attached.
     pub fn observe(&self, force: bool) -> Option<crate::media::observation::Observation> {
-        let sampler = self
-            .observation
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
+        let sampler = self.observation.get()?;
         if force {
             // Move the pacing clock back exactly one interval: the first
             // `try_sample` below passes the gate and re-claims the slot, so a
@@ -180,24 +178,9 @@ impl SessionMediaTelemetry {
     }
 
     pub fn snapshot(&self) -> SessionMediaStatus {
-        let video_stats = self
-            .video
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let video = video_stats.as_deref().map(video_status);
-        let audio_metrics = self
-            .audio
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let audio = audio_metrics.as_ref().map(audio_status);
-        let sampler = self
-            .observation
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let observation = sampler.as_ref().map(|sampler| sampler.snapshot());
+        let video = self.video.get().map(|stats| video_status(stats));
+        let audio = self.audio.get().map(audio_status);
+        let observation = self.observation.get().map(|sampler| sampler.snapshot());
         SessionMediaStatus {
             video,
             audio,
@@ -255,6 +238,7 @@ pub struct AudioSenderStatus {
     pub write_duration_p95_ns: u64,
 }
 
+#[cfg(test)]
 fn percentile(sorted: &[u64], p95: bool) -> u64 {
     if sorted.is_empty() {
         return 0;
@@ -267,6 +251,27 @@ fn percentile(sorted: &[u64], p95: bool) -> u64 {
     sorted[index.min(sorted.len() - 1)]
 }
 
+/// Extract exact `(p50, p95)` in O(N) time using `select_nth_unstable`,
+/// matching [`percentile`] on a fully sorted slice.
+fn select_p50_p95(values: &mut [u64]) -> (u64, u64) {
+    let n = values.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let p95_idx = ((n as u128 * 95).div_ceil(100) as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    let p50_idx = (n / 2).saturating_sub(1).min(n - 1);
+    let (_, &mut p95, _) = values.select_nth_unstable(p95_idx);
+    let p50 = if p50_idx == p95_idx {
+        p95
+    } else {
+        let (_, &mut p50, _) = values[..p95_idx].select_nth_unstable(p50_idx);
+        p50
+    };
+    (p50, p95)
+}
+
 fn video_status(statistics: &VideoSenderStatistics) -> VideoSenderStatus {
     let snapshot = statistics.snapshot();
     let n = snapshot.recent_timings.len().min(256);
@@ -274,28 +279,20 @@ fn video_status(statistics: &VideoSenderStatistics) -> VideoSenderStatus {
     for (i, timing) in snapshot.recent_timings.iter().take(n).enumerate() {
         scratch[i] = timing.mailbox_age.as_nanos() as u64;
     }
-    scratch[..n].sort_unstable();
-    let mailbox_age_p50_ns = percentile(&scratch[..n], false);
-    let mailbox_age_p95_ns = percentile(&scratch[..n], true);
+    let (mailbox_age_p50_ns, mailbox_age_p95_ns) = select_p50_p95(&mut scratch[..n]);
     for (i, timing) in snapshot.recent_timings.iter().take(n).enumerate() {
         scratch[i] = timing.encode_wall_time.as_nanos() as u64;
     }
-    scratch[..n].sort_unstable();
-    let encode_wall_p50_ns = percentile(&scratch[..n], false);
-    let encode_wall_p95_ns = percentile(&scratch[..n], true);
+    let (encode_wall_p50_ns, encode_wall_p95_ns) = select_p50_p95(&mut scratch[..n]);
     for (i, timing) in snapshot.recent_timings.iter().take(n).enumerate() {
         scratch[i] = timing.capture_to_submit.as_nanos() as u64;
     }
-    scratch[..n].sort_unstable();
-    let capture_to_submit_p50_ns = percentile(&scratch[..n], false);
-    let capture_to_submit_p95_ns = percentile(&scratch[..n], true);
+    let (capture_to_submit_p50_ns, capture_to_submit_p95_ns) = select_p50_p95(&mut scratch[..n]);
     let na = snapshot.act_to_change_ns.len().min(256);
     for (i, &val) in snapshot.act_to_change_ns.iter().take(na).enumerate() {
         scratch[i] = val;
     }
-    scratch[..na].sort_unstable();
-    let act_to_change_p50_ns = percentile(&scratch[..na], false);
-    let act_to_change_p95_ns = percentile(&scratch[..na], true);
+    let (act_to_change_p50_ns, act_to_change_p95_ns) = select_p50_p95(&mut scratch[..na]);
     VideoSenderStatus {
         sent_frames: snapshot.sent_frames,
         overwritten_frames: snapshot.overwritten_frames,
@@ -320,15 +317,12 @@ fn audio_status(metrics: &RealtimeAudioSenderMetrics) -> AudioSenderStatus {
     for (i, write) in snapshot.writes.iter().take(n).enumerate() {
         scratch[i] = write.captured_to_write_age_ns;
     }
-    scratch[..n].sort_unstable();
-    let captured_to_write_age_p50_ns = percentile(&scratch[..n], false);
-    let captured_to_write_age_p95_ns = percentile(&scratch[..n], true);
+    let (captured_to_write_age_p50_ns, captured_to_write_age_p95_ns) =
+        select_p50_p95(&mut scratch[..n]);
     for (i, write) in snapshot.writes.iter().take(n).enumerate() {
         scratch[i] = write.write_duration_ns;
     }
-    scratch[..n].sort_unstable();
-    let write_duration_p50_ns = percentile(&scratch[..n], false);
-    let write_duration_p95_ns = percentile(&scratch[..n], true);
+    let (write_duration_p50_ns, write_duration_p95_ns) = select_p50_p95(&mut scratch[..n]);
     AudioSenderStatus {
         writes: metrics.writes_count(),
         stale_block_drops: snapshot.stale_block_drops,
@@ -632,6 +626,18 @@ impl RealtimeSessionManager {
         Self::with_dispatcher(controls, CommandDispatcher::Typed(execute), factory, config)
     }
 
+    /// Crate-internal desktop constructor that binds each session's DataChannel
+    /// dispatcher directly to its per-session `OnceLock<Arc<RealtimeActionExecutor>>`
+    /// without a global mutex or session-id map lookup.
+    #[cfg(all(windows, feature = "media-codecs"))]
+    pub(crate) fn with_desktop_factory(
+        controls: Arc<ControlRegistry>,
+        factory: SessionMediaFactory,
+        config: RealtimeSessionConfig,
+    ) -> Result<Self, SessionError> {
+        Self::with_dispatcher(controls, CommandDispatcher::Direct, Some(factory), config)
+    }
+
     fn with_dispatcher(
         controls: Arc<ControlRegistry>,
         execute: CommandDispatcher,
@@ -763,6 +769,8 @@ impl RealtimeSessionManager {
         let permit = Arc::new(permit);
         let worker_permit = Arc::clone(&permit);
         let worker_cancellation = cancellation.clone();
+        let action_executor: Arc<OnceLock<Arc<super::action::RealtimeActionExecutor>>> =
+            Arc::new(OnceLock::new());
         let command = match &self.inner.execute {
             CommandDispatcher::Json(execute) => {
                 let (queue, receiver) = CommandQueue::bounded(
@@ -820,6 +828,35 @@ impl RealtimeSessionManager {
                     queue,
                 }
             }
+            CommandDispatcher::Direct => {
+                let (queue, receiver) = CommandQueue::bounded(
+                    Arc::clone(&self.inner.controls),
+                    &id,
+                    DEFAULT_COMMAND_QUEUE_CAPACITY,
+                    lease_epoch,
+                );
+                let queue = Arc::new(queue);
+                let slot = Arc::clone(&action_executor);
+                let session = spawn_data_channel_command_session(
+                    channel,
+                    Arc::clone(&queue),
+                    receiver,
+                    DEFAULT_COMMAND_MESSAGE_LIMIT_BYTES,
+                    move |command| {
+                        let _capacity = &worker_permit;
+                        if worker_cancellation.is_cancelled() {
+                            return Err("session_closed".into());
+                        }
+                        let executor = slot.get().ok_or("media_not_ready")?;
+                        executor.execute(command)
+                    },
+                )
+                .map_err(|e| SessionError::Signaling(format!("command channel failed: {e:?}")))?;
+                SessionCommandHandle::Typed {
+                    session: tokio::sync::Mutex::new(Some(session)),
+                    queue,
+                }
+            }
         };
         let telemetry = Arc::new(SessionMediaTelemetry::default());
         let context = SessionMediaContext {
@@ -832,6 +869,7 @@ impl RealtimeSessionManager {
             cancellation: cancellation.clone(),
             latest_observation_id: Arc::new(AtomicU64::new(0)),
             telemetry: Arc::clone(&telemetry),
+            action_executor,
         };
         let latest_observation_id = Arc::clone(&context.latest_observation_id);
         let record = Arc::new(SessionRecord {
@@ -973,15 +1011,25 @@ impl RealtimeSessionManager {
             .telemetry
             .observe(force)
             .ok_or_else(|| SessionError::Media("no fresh observation available".into()))?;
-        let (audio_media_type, audio_base64) = match &observation.audio_wav {
-            Some(wav) => (
-                Some("audio/wav"),
-                Some(base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    wav,
-                )),
+        let (audio_media_type, audio_base64) = match observation.audio_base64 {
+            Some(pre_encoded) if !pre_encoded.is_empty() => (Some("audio/wav"), Some(pre_encoded)),
+            _ => match &observation.audio_wav {
+                Some(wav) => (
+                    Some("audio/wav"),
+                    Some(base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        wav,
+                    )),
+                ),
+                None => (None, None),
+            },
+        };
+        let image_base64 = match observation.image_base64 {
+            Some(pre_encoded) if !pre_encoded.is_empty() => pre_encoded,
+            _ => base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                &observation.jpeg,
             ),
-            None => (None, None),
         };
         Ok(SessionObservation {
             observation_id: observation.observation_id.to_string(),
@@ -990,10 +1038,7 @@ impl RealtimeSessionManager {
             source_width: observation.source_width,
             source_height: observation.source_height,
             media_type: "image/jpeg",
-            image_base64: base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                &observation.jpeg,
-            ),
+            image_base64,
             audio_media_type,
             audio_base64,
             diff: observation.diff,
@@ -1258,9 +1303,8 @@ async fn reap_sessions(inner: Weak<Inner>, reap_notify: Arc<Notify>) {
                 .sessions
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let expired: Vec<_> = sessions
-                .iter()
-                .filter(|(_, r)| {
+            let reaped: Vec<_> = sessions
+                .extract_if(|_, r| {
                     r.cancellation.is_cancelled()
                         || r.expires_at <= now
                         || inner
@@ -1268,11 +1312,7 @@ async fn reap_sessions(inner: Weak<Inner>, reap_notify: Arc<Notify>) {
                             .authorize_binding(&r.lease_id, r.epoch)
                             .is_err()
                 })
-                .map(|(id, _)| id.clone())
-                .collect();
-            let reaped: Vec<_> = expired
-                .into_iter()
-                .filter_map(|id| sessions.remove(&id))
+                .map(|(_, record)| record)
                 .collect();
             let earliest_expiry = sessions.values().map(|r| r.expires_at).min();
             let next_deadline =
@@ -1344,6 +1384,17 @@ mod status_tests {
         let sorted = (1..=100).collect::<Vec<u64>>();
         assert_eq!(percentile(&sorted, false), 50);
         assert_eq!(percentile(&sorted, true), 95);
+
+        // Verify O(N) select_p50_p95 matches sorted percentile across sizes and permutations.
+        for len in [0usize, 1, 2, 3, 19, 20, 100, 256] {
+            let mut input: Vec<u64> = (0..len)
+                .map(|i| ((i * 73 + 19) % (len.max(1) * 3)) as u64)
+                .collect();
+            let mut sorted_ref = input.clone();
+            sorted_ref.sort_unstable();
+            let expected = (percentile(&sorted_ref, false), percentile(&sorted_ref, true));
+            assert_eq!(select_p50_p95(&mut input), expected, "len={len}");
+        }
     }
 
     /// `force` must produce a second sample inside the pacing interval, and a
