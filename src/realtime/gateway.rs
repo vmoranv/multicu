@@ -125,19 +125,20 @@ impl GatewayObservation {
     /// and its full-document re-serialization.
     pub fn from_mcp_json_str(text: &str) -> Result<Self, String> {
         #[derive(Deserialize)]
-        struct RawObservation {
+        struct RawObservation<'a> {
             observation_id: String,
             width: u32,
             height: u32,
             source_width: Option<u32>,
             source_height: Option<u32>,
-            media_type: Option<String>,
+            #[serde(borrow)]
+            media_type: Option<std::borrow::Cow<'a, str>>,
             image_base64: String,
             audio_base64: Option<String>,
             audio_source: Option<String>,
             diff: Option<ObservationDiffMeta>,
         }
-        let raw: RawObservation = serde_json::from_str(text)
+        let raw: RawObservation<'_> = serde_json::from_str(text)
             .map_err(|error| format!("observe: invalid JSON: {error}"))?;
         let media_type = raw.media_type.as_deref().unwrap_or("image/jpeg");
         if !media_type.eq_ignore_ascii_case("image/jpeg") {
@@ -193,6 +194,7 @@ impl GatewayObservation {
             self.audio_wav.clone(),
             self.image_base64.clone(),
             self.audio_base64.clone(),
+            self.audio_source.clone(),
         )
     }
 
@@ -201,7 +203,8 @@ impl GatewayObservation {
         let audio_wav = self.audio_wav.take();
         let image_base64 = self.image_base64.take();
         let audio_base64 = self.audio_base64.take();
-        self.adapter_observation(jpeg, audio_wav, image_base64, audio_base64)
+        let audio_source = self.audio_source.take();
+        self.adapter_observation(jpeg, audio_wav, image_base64, audio_base64, audio_source)
     }
 
     fn adapter_observation(
@@ -210,6 +213,7 @@ impl GatewayObservation {
         audio_wav: Option<Vec<u8>>,
         image_base64: Option<String>,
         audio_base64: Option<String>,
+        audio_source: Option<String>,
     ) -> Observation {
         Observation {
             observation_id: self.observation_id.parse::<u64>().unwrap_or(0),
@@ -223,7 +227,7 @@ impl GatewayObservation {
             diff: self.diff,
             image_base64,
             audio_base64,
-            audio_source: self.audio_source.clone(),
+            audio_source,
         }
     }
 }
@@ -484,6 +488,7 @@ impl GatewayLoop {
                             observation.audio_wav = adapter_observation.audio_wav;
                             observation.image_base64 = adapter_observation.image_base64;
                             observation.audio_base64 = adapter_observation.audio_base64;
+                            observation.audio_source = adapter_observation.audio_source;
                             report.actions_attempted += 1;
                             let act_started = Instant::now();
                             let outcome = self
@@ -698,22 +703,24 @@ impl McpGatewayTransport {
         }
     }
 
-    async fn call_raw(&self, name: &str, arguments: Value) -> Result<String, String> {
-        use rmcp::model::CallToolRequestParams;
-        let arguments = arguments
-            .as_object()
-            .cloned()
-            .ok_or_else(|| format!("{name}: arguments must be a JSON object"))?;
+    async fn call_raw(&self, name: &'static str, arguments: Value) -> Result<String, String> {
+        use rmcp::model::{CallToolRequestParams, ContentBlock};
+        let Value::Object(arguments) = arguments else {
+            return Err(format!("{name}: arguments must be a JSON object"));
+        };
         let result = self
             .peer
-            .call_tool(CallToolRequestParams::new(name.to_owned()).with_arguments(arguments))
+            .call_tool(CallToolRequestParams::new(name).with_arguments(arguments))
             .await
             .map_err(|error| format!("{name}: MCP call failed: {error}"))?;
         let text = result
             .content
-            .first()
-            .and_then(|content| content.as_text())
-            .map(|text| text.text.clone())
+            .into_iter()
+            .next()
+            .and_then(|content| match content {
+                ContentBlock::Text(text) => Some(text.text),
+                _ => None,
+            })
             .ok_or_else(|| format!("{name}: tool result has no JSON text"))?;
         if result.is_error == Some(true) {
             // Errors are tiny: only parse the DOM on the failure branch.

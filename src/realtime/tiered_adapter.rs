@@ -9,6 +9,9 @@
 //! - Hysteresis: `theta_down > theta_up` prevents rapid tier oscillation.
 
 use std::{
+    borrow::Cow,
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -18,9 +21,9 @@ use std::{
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::Mutex as AsyncMutex,
 };
@@ -114,15 +117,34 @@ enum ActiveTier {
     Slow,
 }
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+struct InternalDecision {
+    tier: TraceDecisionTier,
+    confidence: Option<f32>,
+    escalate_reason: Option<Cow<'static, str>>,
+}
+
 struct RouterState {
     active: ActiveTier,
     last_instruction: Option<String>,
-    subgoal_hint: Option<String>,
+    subgoal_hint: Option<Arc<str>>,
     t1_probe_streak: u32,
     t2_cooldown: u32,
     pending_t1_action: bool,
     stall_count: u32,
-    last_decision: TierDecisionSnapshot,
+    last_decision: InternalDecision,
+}
+
+struct TierRouterAtomics {
+    t0_skips: AtomicU64,
+    t1_fast_calls: AtomicU64,
+    t2_slow_calls: AtomicU64,
+    confidence_escalations: AtomicU64,
+    explicit_escalations: AtomicU64,
+    stall_escalations: AtomicU64,
+    audio_escalations: AtomicU64,
 }
 
 /// Composite [`ModelAdapter`] that routes observations across `T0_Skip`,
@@ -131,14 +153,8 @@ pub struct TieredModelAdapter {
     fast: Arc<dyn FastReflexAdapter>,
     slow: Arc<dyn ModelAdapter>,
     config: TierRouterConfig,
-    state: Mutex<RouterState>,
-    t0_skips: AtomicU64,
-    t1_fast_calls: AtomicU64,
-    t2_slow_calls: AtomicU64,
-    confidence_escalations: AtomicU64,
-    explicit_escalations: AtomicU64,
-    stall_escalations: AtomicU64,
-    audio_escalations: AtomicU64,
+    state: CachePadded<Mutex<RouterState>>,
+    stats: CachePadded<TierRouterAtomics>,
 }
 
 impl TieredModelAdapter {
@@ -156,7 +172,7 @@ impl TieredModelAdapter {
             fast,
             slow,
             config,
-            state: Mutex::new(RouterState {
+            state: CachePadded(Mutex::new(RouterState {
                 active: ActiveTier::Slow,
                 last_instruction: None,
                 subgoal_hint: None,
@@ -164,19 +180,21 @@ impl TieredModelAdapter {
                 t2_cooldown: 1,
                 pending_t1_action: false,
                 stall_count: 0,
-                last_decision: TierDecisionSnapshot {
+                last_decision: InternalDecision {
                     tier: TraceDecisionTier::T2Slow,
                     confidence: None,
                     escalate_reason: None,
                 },
+            })),
+            stats: CachePadded(TierRouterAtomics {
+                t0_skips: AtomicU64::new(0),
+                t1_fast_calls: AtomicU64::new(0),
+                t2_slow_calls: AtomicU64::new(0),
+                confidence_escalations: AtomicU64::new(0),
+                explicit_escalations: AtomicU64::new(0),
+                stall_escalations: AtomicU64::new(0),
+                audio_escalations: AtomicU64::new(0),
             }),
-            t0_skips: AtomicU64::new(0),
-            t1_fast_calls: AtomicU64::new(0),
-            t2_slow_calls: AtomicU64::new(0),
-            confidence_escalations: AtomicU64::new(0),
-            explicit_escalations: AtomicU64::new(0),
-            stall_escalations: AtomicU64::new(0),
-            audio_escalations: AtomicU64::new(0),
         }
     }
 
@@ -185,38 +203,192 @@ impl TieredModelAdapter {
     }
 
     pub fn set_subgoal_hint(&self, hint: Option<String>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.subgoal_hint = hint;
+        let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.subgoal_hint = hint.map(Arc::from);
     }
 
     pub fn stats(&self) -> TierRouterStats {
         TierRouterStats {
-            t0_skips: self.t0_skips.load(Ordering::Relaxed),
-            t1_fast_calls: self.t1_fast_calls.load(Ordering::Relaxed),
-            t2_slow_calls: self.t2_slow_calls.load(Ordering::Relaxed),
-            confidence_escalations: self.confidence_escalations.load(Ordering::Relaxed),
-            explicit_escalations: self.explicit_escalations.load(Ordering::Relaxed),
-            stall_escalations: self.stall_escalations.load(Ordering::Relaxed),
-            audio_escalations: self.audio_escalations.load(Ordering::Relaxed),
+            t0_skips: self.stats.0.t0_skips.load(Ordering::Relaxed),
+            t1_fast_calls: self.stats.0.t1_fast_calls.load(Ordering::Relaxed),
+            t2_slow_calls: self.stats.0.t2_slow_calls.load(Ordering::Relaxed),
+            confidence_escalations: self.stats.0.confidence_escalations.load(Ordering::Relaxed),
+            explicit_escalations: self.stats.0.explicit_escalations.load(Ordering::Relaxed),
+            stall_escalations: self.stats.0.stall_escalations.load(Ordering::Relaxed),
+            audio_escalations: self.stats.0.audio_escalations.load(Ordering::Relaxed),
         }
     }
 
     pub fn last_decision(&self) -> TierDecisionSnapshot {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .last_decision
-            .clone()
+        let guard = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        TierDecisionSnapshot {
+            tier: guard.last_decision.tier,
+            confidence: guard.last_decision.confidence,
+            escalate_reason: guard
+                .last_decision
+                .escalate_reason
+                .as_deref()
+                .map(str::to_owned),
+        }
+    }
+
+    async fn run_slow_path(
+        &self,
+        observation: &Observation,
+        instruction: &str,
+        reason: Option<Cow<'static, str>>,
+    ) -> Result<(ProposedAction, String), String> {
+        self.stats.0.t2_slow_calls.fetch_add(1, Ordering::Relaxed);
+        let result = self.slow.propose(observation, instruction).await?;
+        let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.last_decision = InternalDecision {
+            tier: TraceDecisionTier::T2Slow,
+            confidence: None,
+            escalate_reason: reason,
+        };
+        Ok(result)
+    }
+
+    async fn run_fast_inner(
+        &self,
+        observation: &Observation,
+        instruction: &str,
+        subgoal_hint: Option<Arc<str>>,
+        active: ActiveTier,
+    ) -> Result<(ProposedAction, String), String> {
+        self.stats.0.t1_fast_calls.fetch_add(1, Ordering::Relaxed);
+        let fast_outcome = self
+            .fast
+            .propose_fast(observation, instruction, subgoal_hint.as_deref())
+            .await;
+
+        let (accept_fast, escalate_reason, fast_result) = match fast_outcome {
+            Ok(proposal) => {
+                let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(reason) = proposal.escalate_reason {
+                    self.stats
+                        .0
+                        .explicit_escalations
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.active = ActiveTier::Slow;
+                    state.t1_probe_streak = 0;
+                    state.t2_cooldown = 1;
+                    (false, Some(Cow::Owned(reason)), None)
+                } else if matches!(proposal.action, ProposedAction::TypeText { .. }) {
+                    self.stats
+                        .0
+                        .explicit_escalations
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.active = ActiveTier::Slow;
+                    state.t1_probe_streak = 0;
+                    state.t2_cooldown = 1;
+                    (false, Some(Cow::Borrowed("type_text_requires_slow")), None)
+                } else {
+                    match active {
+                        ActiveTier::Fast => {
+                            if proposal.confidence < self.config.theta_up {
+                                self.stats
+                                    .0
+                                    .confidence_escalations
+                                    .fetch_add(1, Ordering::Relaxed);
+                                state.active = ActiveTier::Slow;
+                                state.t1_probe_streak = 0;
+                                state.t2_cooldown = 1;
+                                (false, Some(Cow::Borrowed("low_confidence")), None)
+                            } else {
+                                state.pending_t1_action =
+                                    !matches!(proposal.action, ProposedAction::Noop);
+                                state.last_decision = InternalDecision {
+                                    tier: TraceDecisionTier::T1Fast,
+                                    confidence: Some(proposal.confidence),
+                                    escalate_reason: None,
+                                };
+                                (true, None, Some((proposal.action, proposal.raw_text)))
+                            }
+                        }
+                        ActiveTier::Slow => {
+                            if proposal.confidence >= self.config.theta_down {
+                                state.t1_probe_streak = state.t1_probe_streak.saturating_add(1);
+                                if state.t1_probe_streak >= self.config.down_streak_required {
+                                    state.active = ActiveTier::Fast;
+                                    state.t1_probe_streak = 0;
+                                    state.pending_t1_action =
+                                        !matches!(proposal.action, ProposedAction::Noop);
+                                    state.last_decision = InternalDecision {
+                                        tier: TraceDecisionTier::T1Fast,
+                                        confidence: Some(proposal.confidence),
+                                        escalate_reason: None,
+                                    };
+                                    (true, None, Some((proposal.action, proposal.raw_text)))
+                                } else {
+                                    (false, Some(Cow::Borrowed("t1_warmup_probe")), None)
+                                }
+                            } else {
+                                state.t1_probe_streak = 0;
+                                (false, Some(Cow::Borrowed("below_theta_down")), None)
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+                state.active = ActiveTier::Slow;
+                state.t1_probe_streak = 0;
+                state.t2_cooldown = 1;
+                (false, Some(Cow::Owned(format!("fast_error:{err}"))), None)
+            }
+        };
+
+        if accept_fast && let Some(res) = fast_result {
+            return Ok(res);
+        }
+
+        self.run_slow_path(observation, instruction, escalate_reason)
+            .await
+    }
+
+    async fn run_fast_path(
+        &self,
+        observation: &Observation,
+        instruction: &str,
+        subgoal_hint: Option<Arc<str>>,
+        active: ActiveTier,
+    ) -> Result<(ProposedAction, String), String> {
+        let needs_jpeg_cache = observation
+            .image_base64
+            .as_deref()
+            .is_none_or(str::is_empty);
+        let needs_audio_cache = observation
+            .audio_wav
+            .as_deref()
+            .is_some_and(|w| !w.is_empty())
+            && observation
+                .audio_base64
+                .as_deref()
+                .is_none_or(str::is_empty);
+        if needs_jpeg_cache || needs_audio_cache {
+            let cache = Arc::new(Mutex::new(SharedMediaB64Cache::default()));
+            MEDIA_B64_CACHE
+                .scope(
+                    cache,
+                    self.run_fast_inner(observation, instruction, subgoal_hint, active),
+                )
+                .await
+        } else {
+            self.run_fast_inner(observation, instruction, subgoal_hint, active)
+                .await
+        }
     }
 }
 
 enum PreRoutePlan {
     Skip,
     RunSlow {
-        reason: Option<String>,
+        reason: Option<Cow<'static, str>>,
     },
     RunFast {
-        subgoal_hint: Option<String>,
+        subgoal_hint: Option<Arc<str>>,
         active: ActiveTier,
     },
 }
@@ -225,16 +397,16 @@ enum PreRoutePlan {
 struct SharedMediaB64Cache {
     observation_id: u64,
     jpeg_len: usize,
-    jpeg_b64: Option<Arc<str>>,
+    jpeg_b64: Option<Arc<String>>,
     audio_len: usize,
-    audio_b64: Option<Arc<str>>,
+    audio_b64: Option<Arc<String>>,
 }
 
 tokio::task_local! {
     static MEDIA_B64_CACHE: Arc<Mutex<SharedMediaB64Cache>>;
 }
 
-pub(crate) fn try_get_cached_jpeg_b64(observation: &Observation) -> Option<Arc<str>> {
+pub(crate) fn try_get_cached_jpeg_b64(observation: &Observation) -> Option<Arc<String>> {
     MEDIA_B64_CACHE
         .try_with(|cache| {
             let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
@@ -247,7 +419,7 @@ pub(crate) fn try_get_cached_jpeg_b64(observation: &Observation) -> Option<Arc<s
         .flatten()
 }
 
-pub(crate) fn try_get_cached_audio_b64(observation: &Observation) -> Option<Arc<str>> {
+pub(crate) fn try_get_cached_audio_b64(observation: &Observation) -> Option<Arc<String>> {
     let audio = observation.audio_wav.as_deref()?;
     MEDIA_B64_CACHE
         .try_with(|cache| {
@@ -260,13 +432,11 @@ pub(crate) fn try_get_cached_audio_b64(observation: &Observation) -> Option<Arc<
         .flatten()
 }
 
-fn get_or_encode_jpeg_b64(observation: &Observation) -> Arc<str> {
+fn get_or_encode_jpeg_b64(observation: &Observation) -> Arc<String> {
     if let Some(cached) = try_get_cached_jpeg_b64(observation) {
         return cached;
     }
-    let encoded: Arc<str> = base64::engine::general_purpose::STANDARD
-        .encode(&observation.jpeg)
-        .into();
+    let encoded = Arc::new(base64::engine::general_purpose::STANDARD.encode(&observation.jpeg));
     let _ = MEDIA_B64_CACHE.try_with(|cache| {
         let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
         guard.observation_id = observation.observation_id;
@@ -276,12 +446,12 @@ fn get_or_encode_jpeg_b64(observation: &Observation) -> Arc<str> {
     encoded
 }
 
-fn get_or_encode_audio_b64(observation: &Observation) -> Option<Arc<str>> {
+fn get_or_encode_audio_b64(observation: &Observation) -> Option<Arc<String>> {
     let wav = observation.audio_wav.as_deref().filter(|w| !w.is_empty())?;
     if let Some(cached) = try_get_cached_audio_b64(observation) {
         return Some(cached);
     }
-    let encoded: Arc<str> = base64::engine::general_purpose::STANDARD.encode(wav).into();
+    let encoded = Arc::new(base64::engine::general_purpose::STANDARD.encode(wav));
     let _ = MEDIA_B64_CACHE.try_with(|cache| {
         let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
         guard.observation_id = observation.observation_id;
@@ -291,13 +461,24 @@ fn get_or_encode_audio_b64(observation: &Observation) -> Option<Arc<str>> {
     Some(encoded)
 }
 
-#[async_trait]
 impl ModelAdapter for TieredModelAdapter {
-    async fn propose(
-        &self,
-        observation: &Observation,
-        instruction: &str,
-    ) -> Result<(ProposedAction, String), String> {
+    fn propose<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        observation: &'life1 Observation,
+        instruction: &'life2 str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<(ProposedAction, String), String>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
         let has_audio = observation.audio_wav.is_some() || observation.audio_base64.is_some();
         let (is_static, changed_tiles) = match observation.diff {
             Some(diff) => (
@@ -308,7 +489,7 @@ impl ModelAdapter for TieredModelAdapter {
         };
 
         let plan = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
             let instruction_changed = state
                 .last_instruction
                 .as_deref()
@@ -333,29 +514,35 @@ impl ModelAdapter for TieredModelAdapter {
             }
 
             if self.config.escalate_on_audio && has_audio {
-                self.audio_escalations.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .0
+                    .audio_escalations
+                    .fetch_add(1, Ordering::Relaxed);
                 state.active = ActiveTier::Slow;
                 state.t1_probe_streak = 0;
                 state.t2_cooldown = 0;
                 state.stall_count = 0;
                 PreRoutePlan::RunSlow {
-                    reason: Some("vad_audio_barge_in".into()),
+                    reason: Some(Cow::Borrowed("vad_audio_barge_in")),
                 }
             } else if state.stall_count >= self.config.stall_limit {
-                self.stall_escalations.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .0
+                    .stall_escalations
+                    .fetch_add(1, Ordering::Relaxed);
                 state.active = ActiveTier::Slow;
                 state.t1_probe_streak = 0;
                 state.t2_cooldown = 0;
                 state.stall_count = 0;
                 PreRoutePlan::RunSlow {
-                    reason: Some("visual_stall".into()),
+                    reason: Some(Cow::Borrowed("visual_stall")),
                 }
             } else if self.config.skip_static_frames
                 && is_static
                 && !instruction_changed
                 && !has_audio
             {
-                state.last_decision = TierDecisionSnapshot {
+                state.last_decision = InternalDecision {
                     tier: TraceDecisionTier::T0Skip,
                     confidence: Some(1.0),
                     escalate_reason: None,
@@ -374,137 +561,16 @@ impl ModelAdapter for TieredModelAdapter {
 
         match plan {
             PreRoutePlan::Skip => {
-                self.t0_skips.fetch_add(1, Ordering::Relaxed);
-                Ok((ProposedAction::Noop, "n".into()))
+                self.stats.0.t0_skips.fetch_add(1, Ordering::Relaxed);
+                Box::pin(std::future::ready(Ok((ProposedAction::Noop, "n".into()))))
             }
             PreRoutePlan::RunSlow { reason } => {
-                self.t2_slow_calls.fetch_add(1, Ordering::Relaxed);
-                let result = self.slow.propose(observation, instruction).await?;
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.last_decision = TierDecisionSnapshot {
-                    tier: TraceDecisionTier::T2Slow,
-                    confidence: None,
-                    escalate_reason: reason,
-                };
-                Ok(result)
+                Box::pin(self.run_slow_path(observation, instruction, reason))
             }
             PreRoutePlan::RunFast {
                 subgoal_hint,
                 active,
-            } => {
-                let cache = Arc::new(Mutex::new(SharedMediaB64Cache::default()));
-                MEDIA_B64_CACHE
-                    .scope(cache, async {
-                        self.t1_fast_calls.fetch_add(1, Ordering::Relaxed);
-                        let fast_outcome = self
-                            .fast
-                            .propose_fast(observation, instruction, subgoal_hint.as_deref())
-                            .await;
-
-                        let (accept_fast, escalate_reason, fast_result) = match fast_outcome {
-                            Ok(proposal) => {
-                                let mut state =
-                                    self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                                if let Some(reason) = proposal.escalate_reason {
-                                    self.explicit_escalations.fetch_add(1, Ordering::Relaxed);
-                                    state.active = ActiveTier::Slow;
-                                    state.t1_probe_streak = 0;
-                                    state.t2_cooldown = 1;
-                                    (false, Some(reason), None)
-                                } else if matches!(proposal.action, ProposedAction::TypeText { .. })
-                                {
-                                    self.explicit_escalations.fetch_add(1, Ordering::Relaxed);
-                                    state.active = ActiveTier::Slow;
-                                    state.t1_probe_streak = 0;
-                                    state.t2_cooldown = 1;
-                                    (false, Some("type_text_requires_slow".into()), None)
-                                } else {
-                                    match active {
-                                        ActiveTier::Fast => {
-                                            if proposal.confidence < self.config.theta_up {
-                                                self.confidence_escalations
-                                                    .fetch_add(1, Ordering::Relaxed);
-                                                state.active = ActiveTier::Slow;
-                                                state.t1_probe_streak = 0;
-                                                state.t2_cooldown = 1;
-                                                (false, Some("low_confidence".into()), None)
-                                            } else {
-                                                state.pending_t1_action = !matches!(
-                                                    proposal.action,
-                                                    ProposedAction::Noop
-                                                );
-                                                state.last_decision = TierDecisionSnapshot {
-                                                    tier: TraceDecisionTier::T1Fast,
-                                                    confidence: Some(proposal.confidence),
-                                                    escalate_reason: None,
-                                                };
-                                                (
-                                                    true,
-                                                    None,
-                                                    Some((proposal.action, proposal.raw_text)),
-                                                )
-                                            }
-                                        }
-                                        ActiveTier::Slow => {
-                                            if proposal.confidence >= self.config.theta_down {
-                                                state.t1_probe_streak =
-                                                    state.t1_probe_streak.saturating_add(1);
-                                                if state.t1_probe_streak
-                                                    >= self.config.down_streak_required
-                                                {
-                                                    state.active = ActiveTier::Fast;
-                                                    state.t1_probe_streak = 0;
-                                                    state.pending_t1_action = !matches!(
-                                                        proposal.action,
-                                                        ProposedAction::Noop
-                                                    );
-                                                    state.last_decision = TierDecisionSnapshot {
-                                                        tier: TraceDecisionTier::T1Fast,
-                                                        confidence: Some(proposal.confidence),
-                                                        escalate_reason: None,
-                                                    };
-                                                    (
-                                                        true,
-                                                        None,
-                                                        Some((proposal.action, proposal.raw_text)),
-                                                    )
-                                                } else {
-                                                    (false, Some("t1_warmup_probe".into()), None)
-                                                }
-                                            } else {
-                                                state.t1_probe_streak = 0;
-                                                (false, Some("below_theta_down".into()), None)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                let mut state =
-                                    self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                                state.active = ActiveTier::Slow;
-                                state.t1_probe_streak = 0;
-                                state.t2_cooldown = 1;
-                                (false, Some(format!("fast_error:{err}")), None)
-                            }
-                        };
-
-                        if accept_fast && let Some(res) = fast_result {
-                            return Ok(res);
-                        }
-
-                        self.t2_slow_calls.fetch_add(1, Ordering::Relaxed);
-                        let slow_result = self.slow.propose(observation, instruction).await?;
-                        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        state.last_decision = TierDecisionSnapshot {
-                            tier: TraceDecisionTier::T2Slow,
-                            confidence: None,
-                            escalate_reason,
-                        };
-                        Ok(slow_result)
-                    })
-                    .await
-            }
+            } => Box::pin(self.run_fast_path(observation, instruction, subgoal_hint, active)),
         }
     }
 }
@@ -590,13 +656,106 @@ pub struct DxgiFrameSource {
 pub type DxgiSourceProvider = Arc<dyn Fn(&Observation) -> Option<DxgiFrameSource> + Send + Sync>;
 
 const MAX_REFLEX_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_REFLEX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_REFLEX_HEADER_LINES: usize = 128;
 const MAX_REFLEX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_RETAINED_REFLEX_BUF: usize = 512 * 1024;
 
 struct ReflexConn {
-    reader: BufReader<TcpStream>,
-    line_buf: String,
+    stream: TcpStream,
+    read_buf: Vec<u8>,
     body_buf: Vec<u8>,
+}
+
+struct ReflexStreamState {
+    conn: Option<ReflexConn>,
+    req_body_buf: Vec<u8>,
+}
+
+impl ReflexStreamState {
+    fn new() -> Self {
+        Self {
+            conn: None,
+            req_body_buf: Vec::with_capacity(16 * 1024),
+        }
+    }
+
+    fn trim_oversized(&mut self) {
+        if self.req_body_buf.capacity() > MAX_RETAINED_REFLEX_BUF {
+            self.req_body_buf = Vec::with_capacity(16 * 1024);
+        }
+        if let Some(conn) = self.conn.as_mut() {
+            if conn.read_buf.capacity() > MAX_RETAINED_REFLEX_BUF {
+                conn.read_buf = Vec::with_capacity(4096);
+            }
+            if conn.body_buf.capacity() > MAX_RETAINED_REFLEX_BUF {
+                conn.body_buf = Vec::with_capacity(512);
+            }
+        }
+    }
+}
+
+#[inline]
+fn format_diff_mask_hex(mask: [u64; 3]) -> [u8; 48] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 48];
+    for (word_idx, &word) in mask.iter().enumerate() {
+        let base = word_idx * 16;
+        for nibble in 0..16 {
+            let shift = 60 - nibble * 4;
+            out[base + nibble] = HEX[((word >> shift) & 0xF) as usize];
+        }
+    }
+    out
+}
+
+#[inline]
+fn format_content_length_crlf(len: usize, buf: &mut [u8; 24]) -> &[u8] {
+    let mut digits = [0u8; 20];
+    let mut n = len;
+    let mut pos = digits.len();
+    loop {
+        pos -= 1;
+        digits[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let digit_len = digits.len() - pos;
+    buf[..digit_len].copy_from_slice(&digits[pos..]);
+    buf[digit_len..digit_len + 4].copy_from_slice(b"\r\n\r\n");
+    &buf[..digit_len + 4]
+}
+
+#[inline]
+fn find_crlf_crlf(haystack: &[u8]) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(pos) = haystack[offset..].iter().position(|&b| b == b'\n') {
+        let nl = offset + pos;
+        if nl >= 3 && &haystack[nl - 3..=nl] == b"\r\n\r\n" {
+            return Some(nl - 3);
+        }
+        offset = nl + 1;
+    }
+    None
+}
+
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
 }
 
 fn is_stale_retryable(err: &str) -> bool {
@@ -607,7 +766,8 @@ fn is_stale_retryable(err: &str) -> bool {
 
 pub struct HttpFastReflexAdapter {
     config: HttpFastReflexConfig,
-    stream: AsyncMutex<Option<ReflexConn>>,
+    static_http_header_prefix: String,
+    stream: AsyncMutex<ReflexStreamState>,
     dxgi_provider: Option<DxgiSourceProvider>,
 }
 
@@ -622,19 +782,148 @@ struct ReflexHttpResponse {
     escalate_reason: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
 enum ReflexHttpAction {
     Noop,
     Click { x: u16, y: u16 },
     TypeText { text: String },
 }
 
+impl<'de> Deserialize<'de> for ReflexHttpAction {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        enum Kind {
+            Noop,
+            Click,
+            TypeText,
+        }
+        impl<'de> Deserialize<'de> for Kind {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct KindVisitor;
+                impl de::Visitor<'_> for KindVisitor {
+                    type Value = Kind;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("\"noop\", \"click\", or \"type_text\"")
+                    }
+                    fn visit_str<E: de::Error>(self, value: &str) -> Result<Kind, E> {
+                        match value {
+                            "noop" => Ok(Kind::Noop),
+                            "click" => Ok(Kind::Click),
+                            "type_text" => Ok(Kind::TypeText),
+                            other => Err(de::Error::unknown_variant(
+                                other,
+                                &["noop", "click", "type_text"],
+                            )),
+                        }
+                    }
+                }
+                deserializer.deserialize_str(KindVisitor)
+            }
+        }
+        enum Field {
+            Kind,
+            X,
+            Y,
+            Text,
+            Ignore,
+        }
+        impl<'de> Deserialize<'de> for Field {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct FieldVisitor;
+                impl de::Visitor<'_> for FieldVisitor {
+                    type Value = Field;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a reflex action field name")
+                    }
+                    fn visit_str<E: de::Error>(self, value: &str) -> Result<Field, E> {
+                        Ok(match value {
+                            "kind" => Field::Kind,
+                            "x" => Field::X,
+                            "y" => Field::Y,
+                            "text" => Field::Text,
+                            _ => Field::Ignore,
+                        })
+                    }
+                }
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = ReflexHttpAction;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a tagged ReflexHttpAction object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut kind: Option<Kind> = None;
+                let mut x: Option<u16> = None;
+                let mut y: Option<u16> = None;
+                let mut text: Option<String> = None;
+
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::Kind => {
+                            if kind.is_some() {
+                                return Err(de::Error::duplicate_field("kind"));
+                            }
+                            kind = Some(map.next_value::<Kind>()?);
+                        }
+                        Field::X => {
+                            if x.is_some() {
+                                return Err(de::Error::duplicate_field("x"));
+                            }
+                            x = Some(map.next_value()?);
+                        }
+                        Field::Y => {
+                            if y.is_some() {
+                                return Err(de::Error::duplicate_field("y"));
+                            }
+                            y = Some(map.next_value()?);
+                        }
+                        Field::Text => {
+                            if text.is_some() {
+                                return Err(de::Error::duplicate_field("text"));
+                            }
+                            text = Some(map.next_value()?);
+                        }
+                        Field::Ignore => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                match kind.ok_or_else(|| de::Error::missing_field("kind"))? {
+                    Kind::Noop => Ok(ReflexHttpAction::Noop),
+                    Kind::Click => Ok(ReflexHttpAction::Click {
+                        x: x.ok_or_else(|| de::Error::missing_field("x"))?,
+                        y: y.ok_or_else(|| de::Error::missing_field("y"))?,
+                    }),
+                    Kind::TypeText => Ok(ReflexHttpAction::TypeText {
+                        text: text.ok_or_else(|| de::Error::missing_field("text"))?,
+                    }),
+                }
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 impl HttpFastReflexAdapter {
     pub fn new(config: HttpFastReflexConfig) -> Self {
+        let static_http_header_prefix = format!(
+            "POST /v1/reflex HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: ",
+            config.address
+        );
         Self {
             config,
-            stream: AsyncMutex::new(None),
+            static_http_header_prefix,
+            stream: AsyncMutex::new(ReflexStreamState::new()),
             dxgi_provider: None,
         }
     }
@@ -702,32 +991,41 @@ impl HttpFastReflexAdapter {
         if payload.image_base64.is_none() && payload.dxgi_shared_name.is_none() {
             return Err("reflex request requires image_base64 or dxgi_shared_name".to_owned());
         }
-        let body = serde_json::to_vec(payload).map_err(|e| format!("reflex encode: {e}"))?;
-        let req = format!(
-            "POST /v1/reflex HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-            self.config.address,
-            body.len()
-        );
         let deadline = tokio::time::Instant::now() + self.config.timeout;
-
         let mut guard = self.stream.lock().await;
-        let mut parsed_opt: Option<ReflexHttpResponse> = None;
+        guard.req_body_buf.clear();
+        serde_json::to_writer(&mut guard.req_body_buf, payload)
+            .map_err(|e| format!("reflex encode: {e}"))?;
 
-        if let Some(mut conn) = guard.take() {
+        let mut len_buf = [0u8; 24];
+        let len_bytes = format_content_length_crlf(guard.req_body_buf.len(), &mut len_buf);
+        let header_prefix = self.static_http_header_prefix.as_bytes();
+
+        let mut parsed_opt: Option<ReflexHttpResponse> = None;
+        if let Some(mut conn) = guard.conn.take() {
             match self
-                .send_and_read_once(&mut conn, req.as_bytes(), &body, deadline)
+                .send_and_read_once(
+                    &mut conn,
+                    header_prefix,
+                    len_bytes,
+                    &guard.req_body_buf,
+                    deadline,
+                )
                 .await
             {
                 Ok((resp, close_conn)) => {
                     if !close_conn {
-                        *guard = Some(conn);
+                        guard.conn = Some(conn);
                     }
                     parsed_opt = Some(resp);
                 }
                 Err(err) if is_stale_retryable(&err) => {
                     // Reused keep-alive socket went stale/EOF before response; reconnect once.
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    guard.trim_oversized();
+                    return Err(err);
+                }
             }
         }
 
@@ -741,19 +1039,26 @@ impl HttpFastReflexAdapter {
                         .map_err(|e| format!("reflex connect: {e}"))?;
                 let _ = stream.set_nodelay(true);
                 let mut conn = ReflexConn {
-                    reader: BufReader::new(stream),
-                    line_buf: String::with_capacity(128),
+                    stream,
+                    read_buf: Vec::with_capacity(4096),
                     body_buf: Vec::with_capacity(512),
                 };
                 let (resp, close_conn) = self
-                    .send_and_read_once(&mut conn, req.as_bytes(), &body, deadline)
+                    .send_and_read_once(
+                        &mut conn,
+                        header_prefix,
+                        len_bytes,
+                        &guard.req_body_buf,
+                        deadline,
+                    )
                     .await?;
                 if !close_conn {
-                    *guard = Some(conn);
+                    guard.conn = Some(conn);
                 }
                 resp
             }
         };
+        guard.trim_oversized();
         drop(guard);
 
         let action = match parsed.action {
@@ -804,177 +1109,194 @@ impl HttpFastReflexAdapter {
     async fn send_and_read_once(
         &self,
         conn: &mut ReflexConn,
-        req_headers: &[u8],
+        header_prefix: &[u8],
+        len_bytes: &[u8],
         body: &[u8],
         deadline: tokio::time::Instant,
     ) -> Result<(ReflexHttpResponse, bool), String> {
         use std::io::IoSlice;
-        let reader = &mut conn.reader;
-        let line = &mut conn.line_buf;
-        let out_buf = &mut conn.body_buf;
 
         tokio::time::timeout_at(deadline, async {
-            let sock = reader.get_mut();
-            let mut h_off = 0usize;
-            let mut b_off = 0usize;
-            while h_off < req_headers.len() || b_off < body.len() {
-                let n = if h_off < req_headers.len() && b_off < body.len() {
-                    sock.write_vectored(&[
-                        IoSlice::new(&req_headers[h_off..]),
-                        IoSlice::new(&body[b_off..]),
-                    ])
-                    .await?
-                } else if h_off < req_headers.len() {
-                    sock.write(&req_headers[h_off..]).await?
-                } else {
-                    sock.write(&body[b_off..]).await?
-                };
+            let sock = &mut conn.stream;
+            let parts = [header_prefix, len_bytes, body];
+            let mut idx = 0usize;
+            let mut off = 0usize;
+            while idx < parts.len() {
+                let slices = [
+                    IoSlice::new(if idx == 0 { &parts[0][off..] } else { &[] }),
+                    IoSlice::new(if idx == 0 {
+                        parts[1]
+                    } else if idx == 1 {
+                        &parts[1][off..]
+                    } else {
+                        &[]
+                    }),
+                    IoSlice::new(if idx <= 1 { parts[2] } else { &parts[2][off..] }),
+                ];
+                let n = sock
+                    .write_vectored(&slices)
+                    .await
+                    .map_err(|e| format!("reflex write: {e}"))?;
                 if n == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "write returned 0 bytes",
-                    ));
+                    return Err("reflex write: write returned 0 bytes".to_owned());
                 }
-                if h_off < req_headers.len() {
-                    let adv_h = n.min(req_headers.len() - h_off);
-                    h_off += adv_h;
-                    b_off += n - adv_h;
-                } else {
-                    b_off += n;
+                let mut left = n;
+                while idx < parts.len() && left > 0 {
+                    let avail = parts[idx].len() - off;
+                    if left < avail {
+                        off += left;
+                        left = 0;
+                    } else {
+                        left -= avail;
+                        idx += 1;
+                        off = 0;
+                    }
                 }
             }
-            Ok::<(), std::io::Error>(())
-        })
-        .await
-        .map_err(|_| "reflex write timeout".to_owned())?
-        .map_err(|e| format!("reflex write: {e}"))?;
 
-        let (status_code, content_length, close_conn, chunked) =
-            tokio::time::timeout_at(deadline, async {
-                line.clear();
-                let n = reader.read_line(line).await?;
+            conn.read_buf.clear();
+            if conn.read_buf.capacity() < 4096 {
+                conn.read_buf.reserve(4096);
+            }
+            let header_end = loop {
+                let scan_from = conn.read_buf.len().saturating_sub(3);
+                let n = sock.read_buf(&mut conn.read_buf).await.map_err(|e| {
+                    if conn.read_buf.is_empty()
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::UnexpectedEof
+                        )
+                    {
+                        format!("reflex read: UnexpectedEof on status line: {e}")
+                    } else {
+                        format!("reflex read: {e}")
+                    }
+                })?;
                 if n == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "eof on status line",
-                    ));
+                    if conn.read_buf.is_empty() {
+                        return Err("reflex read: eof on status line".to_owned());
+                    }
+                    return Err("reflex read: UnexpectedEof in headers".to_owned());
                 }
-                if line.len() > MAX_REFLEX_HEADER_LINE_BYTES {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "status line too long",
-                    ));
+                if let Some(pos) = find_crlf_crlf(&conn.read_buf[scan_from..]) {
+                    break scan_from + pos + 4;
                 }
-                let mut status_parts = line.split_whitespace();
-                let version = status_parts.next().unwrap_or("");
-                let status_code = status_parts
-                    .next()
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .unwrap_or(0);
-                let mut content_length: Option<usize> = None;
-                let mut close_conn = version.eq_ignore_ascii_case("HTTP/1.0");
-                let mut chunked = false;
-                let mut header_count = 0usize;
-                loop {
-                    header_count += 1;
-                    if header_count > MAX_REFLEX_HEADER_LINES {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "too many response headers",
-                        ));
-                    }
-                    line.clear();
-                    let n = reader.read_line(line).await?;
-                    if n == 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "eof in headers",
-                        ));
-                    }
-                    if line.len() > MAX_REFLEX_HEADER_LINE_BYTES {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "header line too long",
-                        ));
-                    }
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if trimmed.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = trimmed.split_once(':') {
-                        if k.eq_ignore_ascii_case("content-length") {
-                            let parsed = v.trim().parse::<usize>().map_err(|_| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    "invalid Content-Length",
-                                )
-                            })?;
-                            if parsed > MAX_REFLEX_RESPONSE_BYTES {
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    "reflex response exceeds limit",
-                                ));
-                            }
-                            content_length = Some(parsed);
-                        } else if k.eq_ignore_ascii_case("connection")
-                            && v.trim().eq_ignore_ascii_case("close")
-                        {
-                            close_conn = true;
-                        } else if k.eq_ignore_ascii_case("transfer-encoding")
-                            && v.to_ascii_lowercase().contains("chunked")
-                        {
-                            chunked = true;
-                        }
-                    }
+                if conn.read_buf.len() > MAX_REFLEX_HEADER_BYTES {
+                    return Err("reflex read: response headers too large".to_owned());
                 }
-                Ok::<(u16, Option<usize>, bool, bool), std::io::Error>((
-                    status_code,
-                    content_length,
-                    close_conn,
-                    chunked,
-                ))
-            })
-            .await
-            .map_err(|_| "reflex read timeout".to_owned())?
-            .map_err(|e| format!("reflex read: {e}"))?;
+                if conn.read_buf.capacity() == conn.read_buf.len() {
+                    conn.read_buf.reserve(4096);
+                }
+            };
 
-        if !(200..300).contains(&status_code) {
-            return Err(format!("reflex HTTP status {status_code}"));
-        }
-        if chunked {
-            return Err("reflex chunked transfer-encoding unsupported".to_owned());
-        }
-
-        out_buf.clear();
-        let force_close = if let Some(len) = content_length {
-            out_buf.resize(len, 0);
-            tokio::time::timeout_at(deadline, reader.read_exact(out_buf))
-                .await
-                .map_err(|_| "reflex read timeout".to_owned())?
-                .map_err(|e| format!("reflex read: {e}"))?;
-            close_conn
-        } else {
-            let mut total = 0usize;
-            let mut tmp = [0u8; 4096];
-            loop {
-                let n = tokio::time::timeout_at(deadline, reader.read(&mut tmp))
-                    .await
-                    .map_err(|_| "reflex read timeout".to_owned())?
-                    .map_err(|e| format!("reflex read: {e}"))?;
-                if n == 0 {
+            let header_text = std::str::from_utf8(&conn.read_buf[..header_end])
+                .map_err(|e| format!("reflex read: invalid utf8 headers: {e}"))?;
+            let mut lines = header_text.split("\r\n");
+            let status_line = lines.next().unwrap_or("");
+            if status_line.len() > MAX_REFLEX_HEADER_LINE_BYTES {
+                return Err("reflex read: status line too long".to_owned());
+            }
+            let mut status_parts = status_line.split_whitespace();
+            let version = status_parts.next().unwrap_or("");
+            let status_code = status_parts
+                .next()
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let mut content_length: Option<usize> = None;
+            let mut close_conn = version.eq_ignore_ascii_case("HTTP/1.0");
+            let mut chunked = false;
+            let mut header_count = 0usize;
+            for line in lines {
+                if line.is_empty() {
                     break;
                 }
-                total = total.saturating_add(n);
-                if total > MAX_REFLEX_RESPONSE_BYTES {
+                header_count += 1;
+                if header_count > MAX_REFLEX_HEADER_LINES {
+                    return Err("reflex read: too many response headers".to_owned());
+                }
+                if line.len() > MAX_REFLEX_HEADER_LINE_BYTES {
+                    return Err("reflex read: header line too long".to_owned());
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        let parsed = v
+                            .trim()
+                            .parse::<usize>()
+                            .map_err(|_| "reflex read: invalid Content-Length".to_owned())?;
+                        if parsed > MAX_REFLEX_RESPONSE_BYTES {
+                            return Err("reflex read: reflex response exceeds limit".to_owned());
+                        }
+                        content_length = Some(parsed);
+                    } else if k.eq_ignore_ascii_case("connection")
+                        && v.trim().eq_ignore_ascii_case("close")
+                    {
+                        close_conn = true;
+                    } else if k.eq_ignore_ascii_case("transfer-encoding")
+                        && contains_ascii_ignore_case(v, "chunked")
+                    {
+                        chunked = true;
+                    }
+                }
+            }
+
+            if !(200..300).contains(&status_code) {
+                return Err(format!("reflex HTTP status {status_code}"));
+            }
+            if chunked {
+                return Err("reflex chunked transfer-encoding unsupported".to_owned());
+            }
+
+            let available = conn.read_buf.len() - header_end;
+            let (body_slice, force_close): (&[u8], bool) = if let Some(len) = content_length {
+                if available >= len {
+                    (&conn.read_buf[header_end..header_end + len], close_conn)
+                } else {
+                    conn.body_buf.clear();
+                    if conn.body_buf.capacity() < len {
+                        conn.body_buf.reserve(len);
+                    }
+                    conn.body_buf
+                        .extend_from_slice(&conn.read_buf[header_end..]);
+                    conn.body_buf.resize(len, 0);
+                    sock.read_exact(&mut conn.body_buf[available..])
+                        .await
+                        .map_err(|e| format!("reflex read: {e}"))?;
+                    (&conn.body_buf[..len], close_conn)
+                }
+            } else {
+                conn.body_buf.clear();
+                conn.body_buf
+                    .extend_from_slice(&conn.read_buf[header_end..]);
+                if conn.body_buf.len() > MAX_REFLEX_RESPONSE_BYTES {
                     return Err("reflex response exceeds limit".to_owned());
                 }
-                out_buf.extend_from_slice(&tmp[..n]);
-            }
-            true
-        };
-        let parsed: ReflexHttpResponse =
-            serde_json::from_slice(out_buf).map_err(|e| format!("reflex json: {e}"))?;
-        Ok((parsed, force_close))
+                loop {
+                    if conn.body_buf.capacity() - conn.body_buf.len() < 4096 {
+                        conn.body_buf.reserve(4096);
+                    }
+                    let n = sock
+                        .read_buf(&mut conn.body_buf)
+                        .await
+                        .map_err(|e| format!("reflex read: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    if conn.body_buf.len() > MAX_REFLEX_RESPONSE_BYTES {
+                        return Err("reflex response exceeds limit".to_owned());
+                    }
+                }
+                (conn.body_buf.as_slice(), true)
+            };
+
+            let parsed: ReflexHttpResponse =
+                serde_json::from_slice(body_slice).map_err(|e| format!("reflex json: {e}"))?;
+            Ok((parsed, force_close))
+        })
+        .await
+        .map_err(|_| "reflex read timeout".to_owned())?
     }
 }
 
@@ -995,24 +1317,21 @@ impl FastReflexAdapter for HttpFastReflexAdapter {
             Some(pre_encoded) => Some(pre_encoded),
             None => {
                 cached_audio_b64 = get_or_encode_audio_b64(observation);
-                cached_audio_b64.as_deref()
+                cached_audio_b64.as_deref().map(String::as_str)
             }
         };
         let audio_source = observation.audio_source.as_deref();
-        let mut obs_diff_hex: Option<String> = None;
+        let obs_diff_hex_buf: Option<[u8; 48]> =
+            observation.diff.map(|d| format_diff_mask_hex(d.diff_mask));
+        let obs_diff_hex_str = obs_diff_hex_buf
+            .as_ref()
+            .map(|b| std::str::from_utf8(b).expect("ASCII hex"));
         let obs_changed_bbox = observation.diff.and_then(|d| d.changed_bbox);
 
         if self.config.prefer_dxgi_zero_copy
             && let Some(dxgi) = self.dxgi_provider.as_ref().and_then(|p| p(observation))
         {
-            let diff_mask_hex = match dxgi.diff_mask_hex.as_deref() {
-                Some(hex) => Some(hex),
-                None => observation.diff.map(|d| {
-                    obs_diff_hex
-                        .get_or_insert_with(|| d.diff_mask_hex())
-                        .as_str()
-                }),
-            };
+            let diff_mask_hex = dxgi.diff_mask_hex.as_deref().or(obs_diff_hex_str);
             let dxgi_payload = ReflexHttpRequestRef {
                 image_base64: None,
                 dxgi_shared_name: Some(&dxgi.shared_name),
@@ -1045,11 +1364,6 @@ impl FastReflexAdapter for HttpFastReflexAdapter {
             }
         }
 
-        let diff_mask_hex = observation.diff.map(|d| {
-            obs_diff_hex
-                .get_or_insert_with(|| d.diff_mask_hex())
-                .as_str()
-        });
         let cached_image_b64;
         let image_base64: &str = match observation
             .image_base64
@@ -1059,7 +1373,7 @@ impl FastReflexAdapter for HttpFastReflexAdapter {
             Some(pre_encoded) => pre_encoded,
             None => {
                 cached_image_b64 = get_or_encode_jpeg_b64(observation);
-                &cached_image_b64
+                cached_image_b64.as_str()
             }
         };
         let payload = ReflexHttpRequestRef {
@@ -1071,7 +1385,7 @@ impl FastReflexAdapter for HttpFastReflexAdapter {
             source_height: observation.source_height,
             instruction,
             subgoal_hint,
-            diff_mask_hex,
+            diff_mask_hex: obs_diff_hex_str,
             changed_bbox: obs_changed_bbox,
         };
         self.send_request_ref(&payload, observation.width, observation.height)
@@ -1635,5 +1949,137 @@ mod tests {
             .expect("preencoded ok");
         assert_eq!(prop.action, ProposedAction::Noop);
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn reflex_handles_out_of_order_json_split_headers_stale_retry_and_mixed_b64_cache() {
+        // 1. Verify stack hex formatting matches ObservationDiffMeta::diff_mask_hex.
+        let mask = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0x0000_0000_cafe_babe];
+        let diff = ObservationDiffMeta {
+            prev_observation_id: None,
+            is_keyframe: false,
+            grid_cols: DIFF_GRID_COLS,
+            grid_rows: DIFF_GRID_ROWS,
+            diff_mask: mask,
+            changed_tiles: 5,
+            change_ratio_bps: 312,
+            changed_bbox: None,
+        };
+        let hex = format_diff_mask_hex(mask);
+        assert_eq!(std::str::from_utf8(&hex).unwrap(), diff.diff_mask_hex());
+
+        // 2. Out-of-order JSON response keys + split response chunks + stale keep-alive retry.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(async move {
+            // Connection 1: send response with out-of-order action keys split into 4-byte writes,
+            // then close abruptly so request 2 must retry on a new socket with intact body.
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n1 = sock1.read(&mut buf).await.unwrap();
+            assert!(n1 > 0);
+            let body1 = r#"{"action":{"y":250,"x":500,"kind":"click"},"compact":"c 500 250","confidence":0.95}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                body1.len(),
+                body1
+            );
+            for chunk in resp1.as_bytes().chunks(4) {
+                sock1.write_all(chunk).await.unwrap();
+            }
+            drop(sock1);
+
+            // Connection 2: fresh socket after stale retry; verify escaped type_text response.
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let n2 = sock2.read(&mut buf).await.unwrap();
+            let req2_str = std::str::from_utf8(&buf[..n2]).unwrap();
+            assert!(req2_str.contains("retry-check"));
+            let body2 = r#"{"action":{"text":"a\"b\nc","kind":"type_text"},"compact":"t a","confidence":0.91}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body2.len(),
+                body2
+            );
+            sock2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let adapter = HttpFastReflexAdapter::new(HttpFastReflexConfig {
+            address: addr,
+            timeout: Duration::from_secs(2),
+            prefer_dxgi_zero_copy: false,
+        });
+        let obs = make_obs(5, 2, false, false);
+        let p1 = adapter.propose_fast(&obs, "first", None).await.unwrap();
+        assert_eq!(p1.action, ProposedAction::Click { x: 160, y: 50 });
+        let p2 = adapter.propose_fast(&obs, "retry-check", None).await.unwrap();
+        assert_eq!(
+            p2.action,
+            ProposedAction::TypeText {
+                text: "a\"b\nc".into()
+            }
+        );
+        srv.await.unwrap();
+
+        // 3. Mixed observation (pre-encoded image_base64 + raw audio_wav without audio_base64)
+        // must still populate MEDIA_B64_CACHE for audio during T1->T2 escalation.
+        struct EscalatingFast;
+        #[async_trait]
+        impl FastReflexAdapter for EscalatingFast {
+            async fn propose_fast(
+                &self,
+                obs: &Observation,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<FastReflexProposal, String> {
+                let encoded = get_or_encode_audio_b64(obs);
+                assert!(encoded.is_some());
+                Ok(FastReflexProposal {
+                    action: ProposedAction::Noop,
+                    confidence: 0.1,
+                    escalate_reason: Some("force_slow".into()),
+                    raw_text: "n".into(),
+                })
+            }
+        }
+        struct AssertCachedAudioSlow {
+            calls: AtomicU64,
+        }
+        #[async_trait]
+        impl ModelAdapter for AssertCachedAudioSlow {
+            async fn propose(
+                &self,
+                obs: &Observation,
+                _: &str,
+            ) -> Result<(ProposedAction, String), String> {
+                let n = self.calls.fetch_add(1, Ordering::Relaxed);
+                if n >= 1 {
+                    assert!(
+                        try_get_cached_audio_b64(obs).is_some(),
+                        "audio b64 cache must be populated during T1->T2 escalation"
+                    );
+                }
+                Ok((ProposedAction::Noop, "n".into()))
+            }
+        }
+        let slow = Arc::new(AssertCachedAudioSlow {
+            calls: AtomicU64::new(0),
+        });
+        let router = TieredModelAdapter::new(
+            Arc::new(EscalatingFast),
+            Arc::clone(&slow) as Arc<dyn ModelAdapter>,
+            TierRouterConfig {
+                skip_static_frames: false,
+                escalate_on_audio: false,
+                ..Default::default()
+            },
+        );
+        // Prime past cold-start cooldown (call #0 -> direct T2Slow)
+        let mut mixed_obs = make_obs(10, 3, true, true);
+        mixed_obs.image_base64 = Some("PRE_IMG".into());
+        mixed_obs.audio_base64 = None;
+        let _ = router.propose(&mixed_obs, "mixed").await.unwrap();
+        // Call #1 runs RunFast -> EscalatingFast populates audio cache -> AssertCachedAudioSlow reads it
+        let _ = router.propose(&mixed_obs, "mixed").await.unwrap();
+        assert_eq!(slow.calls.load(Ordering::Relaxed), 2);
     }
 }
