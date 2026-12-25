@@ -16,7 +16,7 @@ pub mod trace;
 use serde::de::DeserializeOwned;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, Ordering, fence},
     mpsc::{SyncSender, TrySendError, sync_channel},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -442,7 +442,10 @@ impl<T> CommandQueue<T> {
 
     /// Close this session's command admission and disconnect its receiver.
     pub fn shutdown(&self) {
-        self.execution_open.store(false, Ordering::Release);
+        // SeqCst store pairs with the SeqCst fence+load in `execute_next_with_rejection`
+        // so `try_send(None)` returning `Full` can never be reordered ahead of making
+        // `execution_open == false` visible to a consumer draining the last item.
+        self.execution_open.store(false, Ordering::SeqCst);
         let _ = self.tx.try_send(None);
     }
 }
@@ -471,7 +474,8 @@ impl<T> CommandReceiver<T> {
                 return Err(DispatchError::Closed);
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                if !self.execution_open.load(Ordering::Acquire) {
+                fence(Ordering::SeqCst);
+                if !self.execution_open.load(Ordering::SeqCst) {
                     return Err(DispatchError::Closed);
                 }
             }
