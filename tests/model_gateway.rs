@@ -48,6 +48,9 @@ fn observation(id: u64) -> GatewayObservation {
         audio_wav: None,
         diff: None,
         received_at: Instant::now(),
+        image_base64: None,
+        audio_base64: None,
+        audio_source: None,
     }
 }
 
@@ -516,6 +519,9 @@ async fn mcp_gateway_transport_scales_click_and_round_trips_computer_batch() {
         audio_wav: None,
         diff: None,
         received_at: Instant::now(),
+        image_base64: None,
+        audio_base64: None,
+        audio_source: None,
     };
     let outcome = transport
         .act(
